@@ -6,8 +6,6 @@
 #include "nxrt/kernel.h"
 #include "nxrt/timestep.h"
 
-#include <windows.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -115,19 +113,16 @@ double Stepper::step(double elapsed) {
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // The state the hooks share
 // ---------------------------------------------------------------------------------------------------------------------------------------
+#include "../os/plat.h"
+
 namespace {
 
 constexpr const char* kTag = "timestep";
 
+using nxrt::plat::perf_counter_ns;
+
 double qpc_seconds() {
-    static const double inv = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return 1.0 / static_cast<double>(f.QuadPart);
-    }();
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    return static_cast<double>(t.QuadPart) * inv;
+    return static_cast<double>(nxrt::plat::perf_counter_ns()) * 1e-9;
 }
 
 struct G {
@@ -186,28 +181,17 @@ double clock_now() {
     return s.test_clock ? s.test_clock() : qpc_seconds();
 }
 
-// Waits until the clock reaches target (seconds): a high-resolution timer for the bulk, a spin for the last part.
+// Waits until the clock reaches target (seconds): a host sleep for the bulk, a spin for the last part.
+// Linux: clock_nanosleep is as high-resolution as the waitable timer (CREATE_WAITABLE_TIMER_HIGH_RESOLUTION).
 void wait_until(double target) {
-    static HANDLE timer = [] {
-        HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        return h;
-    }();
     for (;;) {
         const double r = target - clock_now();
         if (r <= 0) return;
         if (r > 0.0012) {
             const double sleep_s = r - 0.0008;
-            if (timer) {
-                LARGE_INTEGER due;
-                due.QuadPart = -static_cast<LONGLONG>(sleep_s * 1e7);
-                if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-                    WaitForSingleObject(timer, 100);
-                    continue;
-                }
-            }
-            Sleep(static_cast<DWORD>(std::max(1.0, sleep_s * 1000.0)));
+            nxrt::plat::thread_sleep_ms(static_cast<uint32_t>(std::max(1.0, sleep_s * 1000.0)));
         } else {
-            YieldProcessor();
+            nxrt::plat::thread_yield();
         }
     }
 }

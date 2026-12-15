@@ -4,9 +4,11 @@
 //   # zone <id> <name>        # thread <index> <os tid> <name>        <t_ns> <dur_ns> <thread index> <zone id> <arg>
 #include "nxrt/ftrace.h"
 
-#include <windows.h>
+#include "../os/plat.h"
 
+#if NXRT_PLAT_WIN32
 #include <intrin.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -54,16 +56,11 @@ size_t g_threads_written = 0;
 bool g_started = false;
 thread_local int t_index = -1;
 
-uint64_t qpc_freq() {
-    static const uint64_t f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return static_cast<uint64_t>(x.QuadPart); }();
-    return f;
-}
-
 int thread_index() {
     if (t_index >= 0) return t_index;
     const uint16_t i = g_next_thread.fetch_add(1);
     if (i >= kMaxThreads) { t_index = static_cast<int>(kMaxThreads - 1); return t_index; }
-    g_thread_tids[i] = GetCurrentThreadId();
+    g_thread_tids[i] = static_cast<uint32_t>(nxrt::plat::thread_id());
     t_index = i;
     return t_index;
 }
@@ -87,7 +84,7 @@ void flush_locked() {
 
 void writer_main() {
     while (!g_stop.load()) {
-        for (int i = 0; i < 10 && !g_stop.load(); ++i) Sleep(100);
+        for (int i = 0; i < 10 && !g_stop.load(); ++i) nxrt::plat::thread_sleep_ms(100);
         std::lock_guard<std::mutex> lk(g_mu);
         flush_locked();
     }
@@ -96,10 +93,7 @@ void writer_main() {
 }  // namespace
 
 uint64_t now_ns() {
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    const uint64_t q = static_cast<uint64_t>(c.QuadPart), f = qpc_freq();
-    return (q / f) * 1000000000ull + ((q % f) * 1000000000ull) / f;
+    return static_cast<uint64_t>(nxrt::plat::perf_counter_ns());
 }
 
 uint16_t zone_id(const char* name) {
@@ -145,11 +139,16 @@ struct CpuSnap {
 CpuSnap take_snap() {
     CpuSnap s;
     std::vector<ThreadRecord> recs = diag_threads_dup();   // private handles: an unregistering thread cannot close ours mid-query
+    // Per-thread cycle time is Windows-only (QueryThreadCycleTime); on POSIX the stall report lists CPU ms as 0.
+#if NXRT_PLAT_WIN32
     for (const ThreadRecord& r : recs) {
         ULONG64 c = 0;
         if (r.host_handle) QueryThreadCycleTime(static_cast<HANDLE>(r.host_handle), &c);
         s.cyc.push_back(c);
     }
+#else
+    s.cyc.assign(recs.size(), 0);
+#endif
     s.th = recs;
     for (ThreadRecord& r : s.th) r.host_handle = nullptr;   // the snapshot keeps tid/name only
     diag_threads_release(recs);
@@ -157,14 +156,18 @@ CpuSnap take_snap() {
 }
 
 double tsc_per_ns() {
+#if NXRT_PLAT_WIN32
     LARGE_INTEGER a, b;
     QueryPerformanceCounter(&a);
     const unsigned long long c0 = __rdtsc();
-    Sleep(60);
+    nxrt::plat::thread_sleep_ms(60);
     QueryPerformanceCounter(&b);
     const unsigned long long c1 = __rdtsc();
     const double ns = static_cast<double>(b.QuadPart - a.QuadPart) * 1e9 / static_cast<double>(qpc_freq());
     return ns > 0 ? static_cast<double>(c1 - c0) / ns : 3.0;
+#else
+    return 0.0;   // no cycle-time measurement on POSIX; the stall report omits the cpu column
+#endif
 }
 
 void sampler_main(std::string path) {
@@ -175,7 +178,7 @@ void sampler_main(std::string path) {
     int dumps = 0;
     CpuSnap snap = take_snap();               // taken just after a frame was seen
     while (!g_stop.load()) {
-        Sleep(3);
+        nxrt::plat::thread_sleep_ms(3);
         const uint64_t last = g_last_frame.load();
         if (!last) continue;
         if (last != handled_frame) {
@@ -227,10 +230,10 @@ void start_from_config() {
     const std::string path = config_get_str("prof", "trace", "");
     if (path.empty()) return;
     g_cap = static_cast<size_t>(config_get_int("prof", "trace_events", 6000000));
-    g_ev = static_cast<Ev*>(VirtualAlloc(nullptr, g_cap * sizeof(Ev), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    g_ev = static_cast<Ev*>(std::malloc(g_cap * sizeof(Ev)));
     if (!g_ev) return;
     g_file = std::fopen(path.c_str(), "wb");
-    if (!g_file) { VirtualFree(g_ev, 0, MEM_RELEASE); g_ev = nullptr; return; }
+    if (!g_file) { std::free(g_ev); g_ev = nullptr; return; }
     g_started = true;
     g_on.store(true);
     g_writer = std::thread(writer_main);

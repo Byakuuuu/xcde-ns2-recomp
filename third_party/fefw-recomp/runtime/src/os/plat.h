@@ -89,6 +89,7 @@ void thread_sleep_ms(uint32_t ms);
 // ---- time ----
 // Monotonic nanoseconds since an arbitrary epoch, never backward, ~1 MHz or finer.
 int64_t perf_counter_ns();
+inline int64_t perf_ns() { return perf_counter_ns(); }   // short alias used by hot call sites
 
 // ---- crash / SEH ----
 // Runs `body(arg)`; returns what happened. On Windows this wraps __try/__except on a dedicated filter chain;

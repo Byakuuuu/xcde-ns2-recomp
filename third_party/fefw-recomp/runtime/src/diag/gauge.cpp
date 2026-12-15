@@ -2,9 +2,18 @@
 // Gauges and the soak sampler (declared in nxrt/gauge.h).
 #include "nxrt/gauge.h"
 
+#include "../os/plat.h"
+
+#if NXRT_PLAT_WIN32
 #include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
+#else
+#include <dirent.h>
+#include <unistd.h>
+#include <cstring>
+#include <cstdlib>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -34,17 +43,14 @@ Registry& reg() {
 // ---- frame times of the window -------------------------------------------------------------------------------------------
 constexpr size_t kRing = 1 << 16;           // frames kept between two samples (enough for 6,500 fps at a 10 s window)
 std::atomic<uint64_t> g_ring_n{0};
-std::atomic<uint64_t> g_film_end{0};   // QPC ticks of the last film end, 0 before the first: the summaries tag themselves with its age
-std::atomic<uint64_t> g_ring[kRing];        // QueryPerformanceCounter ticks of each presented frame
+std::atomic<uint64_t> g_film_end{0};   // ns of the last film end, 0 before the first: the summaries tag themselves with its age
+std::atomic<uint64_t> g_ring[kRing];        // perf_counter_ns of each presented frame
 
 uint64_t qpc() {
-    LARGE_INTEGER v;
-    QueryPerformanceCounter(&v);
-    return (uint64_t)v.QuadPart;
+    return static_cast<uint64_t>(nxrt::plat::perf_counter_ns());
 }
 double qpc_freq() {
-    static double f = [] { LARGE_INTEGER v; QueryPerformanceFrequency(&v); return (double)v.QuadPart; }();
-    return f;
+    return 1e9;   // perf_counter_ns is already nanoseconds
 }
 
 // ---- hitch log -------------------------------------------------------------------------------------------------------------
@@ -297,6 +303,7 @@ Sampler& smp() {
 }
 
 uint32_t thread_count() {
+#if NXRT_PLAT_WIN32
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
     THREADENTRY32 te;
@@ -306,6 +313,16 @@ uint32_t thread_count() {
     if (Thread32First(snap, &te)) do { if (te.th32OwnerProcessID == pid) n++; } while (Thread32Next(snap, &te));
     CloseHandle(snap);
     return n;
+#else
+    // POSIX: count the threads in /proc/self/task.
+    uint32_t n = 0;
+    if (DIR* d = opendir("/proc/self/task")) {
+        while (readdir(d)) n++;
+        closedir(d);
+        return n > 2 ? n - 2 : 0;   // . and ..
+    }
+    return 0;
+#endif
 }
 
 void run(double interval_s, double t0) {
@@ -335,21 +352,64 @@ void run(double interval_s, double t0) {
             p99 = dt[std::min(dt.size() - 1, (size_t)(dt.size() * 0.99))];
             mx = dt.back();
         }
+        // Process vitals. Windows: the psapi numbers. POSIX: /proc/self/stat (vsize/RSS in pages, utime+stime in ticks)
+        // and /proc/self/status for the fd count; handles/GDI/user objects do not exist, reported as 0.
+        uint64_t ws = 0, priv = 0, peak = 0, pagefile = 0, handles = 0;
+        double cpu_ms = 0;
+        uint32_t gdi = 0, user = 0;
+#if NXRT_PLAT_WIN32
         PROCESS_MEMORY_COUNTERS_EX pm{};
         pm.cb = sizeof pm;
         GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm);
-        DWORD handles = 0;
-        GetProcessHandleCount(GetCurrentProcess(), &handles);
+        DWORD h = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &h);
         FILETIME c, e, k, u;
         GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
-        const double cpu_ms = (((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime)) / 10000.0;
+        cpu_ms = (((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime)) / 10000.0;
+        ws = pm.WorkingSetSize; priv = pm.PrivateUsage; peak = pm.PeakWorkingSetSize; pagefile = pm.PagefileUsage;
+        handles = h;
+        gdi = (uint32_t)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        user = (uint32_t)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+#else
+        if (std::FILE* sf = fopen("/proc/self/stat", "r")) {
+            unsigned long long vsz = 0, rss = 0, utime = 0, stime = 0;
+            char state = '?';
+            // fields: 23 vsize, 24 rss; utime 14, stime 15 — skip past the comm field (may contain spaces)
+            char line[512];
+            if (fgets(line, sizeof line, sf)) {
+                char* p = strrchr(line, ')');
+                if (p && sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %llu %llu %*u %*u %*u %*u %*u %*u %*u %llu %llu",
+                                &utime, &stime, &vsz, &rss) == 4) {
+                    ws = rss * 4096ull;
+                    priv = vsz;
+                    pagefile = vsz;
+                    long hz = sysconf(_SC_CLK_TCK);
+                    cpu_ms = static_cast<double>(utime + stime) * 1000.0 / static_cast<double>(hz ? hz : 100);
+                }
+            }
+            fclose(sf);
+        }
+        if (std::FILE* st = fopen("/proc/self/status", "r")) {
+            char line[256];
+            while (fgets(line, sizeof line, st)) {
+                if (sscanf(line, "VmHWM: %llu kB", &peak) == 1) { peak *= 1024; break; }
+            }
+            fclose(st);
+        }
+        handles = 0;
+        if (DIR* fd = opendir("/proc/self/fd")) {
+            while (readdir(fd)) handles++;
+            closedir(fd);
+            handles = handles > 2 ? handles - 2 : 0;
+        }
+#endif
         char buf[640];
         snprintf(buf, sizeof buf,
                  "{\"t\":%.1f,\"frame\":%llu,\"win_frames\":%llu,\"ft_p50\":%.3f,\"ft_p99\":%.3f,\"ft_max\":%.2f,\"ws\":%llu,\"private\":%llu,\"peak_ws\":%llu,"
                  "\"pagefile\":%llu,\"handles\":%lu,\"threads\":%u,\"gdi\":%lu,\"user\":%lu,\"cpu_ms\":%.0f",
-                 now - t0, (unsigned long long)diag_frame_count(), (unsigned long long)window_frames, p50, p99, mx, (unsigned long long)pm.WorkingSetSize,
-                 (unsigned long long)pm.PrivateUsage, (unsigned long long)pm.PeakWorkingSetSize, (unsigned long long)pm.PagefileUsage, (unsigned long)handles,
-                 thread_count(), (unsigned long)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), (unsigned long)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS),
+                 now - t0, (unsigned long long)diag_frame_count(), (unsigned long long)window_frames, p50, p99, mx, ws,
+                 priv, peak, pagefile, (unsigned long)handles,
+                 thread_count(), (unsigned long)gdi, (unsigned long)user,
                  cpu_ms);
         std::string line = buf;
         for (auto& kv : gauge_read_all()) {
