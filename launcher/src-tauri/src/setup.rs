@@ -646,6 +646,8 @@ fn find_tool(names: &[&str], extra: &[PathBuf]) -> Option<PathBuf> {
             }
         }
     }
+    // On Linux the Windows-spelled names are looked up by their Unix names too: the map's keys were lowercased from
+    // the Windows spellings, so clang.exe finds clang, but clang-cl.exe has no equivalent on the PATH.
     names.iter().find_map(|n| which(n)).or_else(|| extra.iter().find(|p| p.is_file()).cloned())
 }
 
@@ -674,6 +676,9 @@ fn python_path() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    if cfg!(target_os = "linux") {
+        return find_tool(&["python3", "python"], &[]);
+    }
     find_tool(&["python.exe"], &[])
 }
 
@@ -697,6 +702,24 @@ pub struct Tool {
 pub fn check_tools(package: bool) -> Vec<Tool> {
     if package {
         return vec![]; // everything the release package needs is in it
+    }
+    if cfg!(target_os = "linux") {
+        // Linux has no Visual Studio, clang-cl, winget or ProgramFiles: the equivalents are found on PATH.
+        let items: Vec<(&str, Option<PathBuf>, &str)> = vec![
+            ("C/C++ compiler (clang or gcc)", find_tool(&["clang++", "g++"], &[]),
+             "pacman -S clang (preferred; gcc works too)."),
+            ("LLVM tools", find_tool(&["llvm-ar", "llvm-lib"], &[]),
+             "pacman -S clang (ships llvm-ar; llvm-lib is the Windows spelling and is not needed on Linux)."),
+            ("CMake", find_tool(&["cmake"], &[]), "CMake 3.25 or newer (pacman -S cmake)."),
+            ("Ninja", find_tool(&["ninja"], &[]), "pacman -S ninja"),
+            ("Python 3 (lz4, capstone, zstandard)", python_path(),
+             "Python 3.12 with lz4, capstone and zstandard (pip install lz4 capstone zstandard), or set XC2_PYTHON to it."),
+            ("Git", find_tool(&["git"], &[]), "pacman -S git (fetches third-party sources during setup)."),
+        ];
+        return items
+            .into_iter()
+            .map(|(name, p, hint)| Tool { name: name.into(), ok: p.is_some(), found: p.map(|p| crate::dump::fwd(&p)).unwrap_or_default(), hint: hint.into() })
+            .collect();
     }
     let pf = |rel: &str| PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join(rel);
     let pf86 = |rel: &str| PathBuf::from(std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into())).join(rel);

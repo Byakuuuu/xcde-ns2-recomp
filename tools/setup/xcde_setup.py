@@ -173,7 +173,19 @@ def step_nvnhle(r, repo):
     digest = hashlib.sha256(zpath.read_bytes()).hexdigest()
     if digest != NVNHLE_SHA256:
         return r.end_step("nvnhle", started, False, "the download does not match its SHA-256 (%s)" % digest)
-    shutil.unpack_archive(str(zpath), str(dist))
+    # The zip stores Windows separators (include\nvnhle\embed.h); on Linux unpack_archive would make literal
+    # backslash file names, so each member is extracted through a normalized path instead.
+    import zipfile
+    dist.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zpath) as z:
+        for m in z.infolist():
+            name = m.filename.replace("\\", "/")
+            if name.endswith("/") or ".." in Path(name).parts:
+                continue
+            out = dist / name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(m) as src, open(out, "wb") as f:
+                shutil.copyfileobj(src, f)
     shutil.rmtree(work, ignore_errors=True)
     ok = nvnhle_ok(dist)
     return r.end_step("nvnhle", started, ok, "" if ok else "the zip does not hold lib/ and include/nvnhle/")

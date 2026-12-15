@@ -314,6 +314,14 @@ def fetch_nxrecomp(r, repo, spec, dest):
     return 0
 
 
+def fetch_third_party_cmd(repo):
+    """The texture-sources fetch command. On Linux there is no PowerShell: the equivalent shell script runs instead.
+    It skips ispc (the zip upstream ships is a Windows binary, and deps.lock.json marks it optional)."""
+    if os.name != "nt":
+        return ["sh", str(repo / "third_party" / "fefw-recomp" / "tools" / "textures" / "scripts" / "fetch_third_party.sh")]
+    return pwsh(repo / "third_party" / "fefw-recomp" / "tools" / "textures" / "scripts" / "fetch_third_party.ps1")
+
+
 def step_sources(r, repo):
     started = r.step("sources")
     lock = json.loads(first_file(repo / "tools" / "setup" / "deps.lock.json", repo / "tools" / "bootstrap" / "deps.lock.json").read_text(encoding="utf-8"))
@@ -328,8 +336,8 @@ def step_sources(r, repo):
     textures = repo / "third_party" / "fefw-recomp" / "tools" / "textures" / "third_party" / "astc-encoder"
     if textures.is_dir():
         r.log("  texture sources already fetched")
-    elif r.run(pwsh(repo / "third_party" / "fefw-recomp" / "tools" / "textures" / "scripts" / "fetch_third_party.ps1"), cwd=repo) != 0:
-        return r.end_step("sources", started, False, "fetch_third_party.ps1 failed")
+    elif r.run(fetch_third_party_cmd(repo), cwd=repo) != 0:
+        return r.end_step("sources", started, False, "fetch_third_party failed")
     return r.end_step("sources", started, True)
 
 
