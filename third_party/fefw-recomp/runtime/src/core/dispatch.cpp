@@ -3,7 +3,7 @@
 // SuperMarioWonderRecomp runtime/src/loader.cpp (thunks, logging stub for unknown imports).
 #include "nxrt/dispatch.h"
 
-#include <windows.h>
+#include "../os/plat.h"
 
 #include <algorithm>
 #include <bit>
@@ -74,9 +74,9 @@ inline uint64_t sdk_flat_index(uint64_t a) { return std::rotr(a - kSdkBase, 2); 
 
 void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
     if (!nx_fn_flat) {
-        void* p = VirtualAlloc(nullptr, kFlatSpan, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+        void* p = plat::alloc_anywhere(kFlatSpan);
         if (!p) return;
-        nx_fn_flat_host = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        nx_fn_flat_host = plat::image_base();
         nx_fn_flat = static_cast<uint32_t*>(p);
         std::atomic_ref<uint64_t>(nx_fn_flat_n).store(kFlatSpan / 4, std::memory_order_release);
     }
@@ -91,7 +91,7 @@ void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
     if (si < kSdkSpan / 4) {
         uint32_t* sf = g_sdk_flat.load(std::memory_order_relaxed);
         if (!sf) {
-            void* p = VirtualAlloc(nullptr, kSdkSpan, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+            void* p = plat::alloc_anywhere(kSdkSpan);
             if (!p) return;
             sf = static_cast<uint32_t*>(p);
             g_sdk_flat.store(sf, std::memory_order_release);
@@ -348,9 +348,11 @@ void host_callback_restore(uint32_t flags) { t_host_cb_flags = flags; }
 void trap(const char* what, uint64_t addr) {
     NXLOG_E("guest", "GUEST TRAP: %s (0x%llx)", what, static_cast<unsigned long long>(addr));
     log_flush();
+#if NXRT_PLAT_WIN32
     RaiseException(0xE0000001, EXCEPTION_NONCONTINUABLE, 0, nullptr);
-    TerminateProcess(GetCurrentProcess(), 2);
-    for (;;) {}
+#endif
+    // POSIX: abort trips the diag signal handler (SIGABRT), which prints the stack before dying.
+    std::abort();
 }
 
 void dispatch_call(::Ctx* c, uint64_t addr) {

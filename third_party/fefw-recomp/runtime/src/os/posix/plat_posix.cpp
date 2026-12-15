@@ -25,10 +25,13 @@
 #include <sched.h>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <setjmp.h>
 #include <atomic>
 #include <mutex>
 #include <new>
+#include <string>
 
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -194,6 +197,30 @@ void* alias_map_anywhere(uint64_t offset, uint64_t size) {
 
 bool unmap_anywhere(void* view, uint64_t size) {
     return view && munmap(view, size) == 0;
+}
+
+void* alloc_anywhere(uint64_t size) {
+    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+}
+
+void alloc_anywhere_free(void* p, uint64_t size) {
+    if (p) munmap(p, size);
+}
+
+uint64_t image_base() {
+    // The lowest mapped address of the process is the ELF image base for the main executable (PIE loads low);
+    // its first mapping has file offset 0 and covers the ELF header.
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        const size_t dash = line.find('-');
+        if (dash == std::string::npos || dash == 0) continue;
+        uint64_t lo = 0;
+        try { lo = std::stoull(line.substr(0, dash), nullptr, 16); } catch (...) { continue; }
+        return lo;
+    }
+    return 0;
 }
 
 void section_destroy() {

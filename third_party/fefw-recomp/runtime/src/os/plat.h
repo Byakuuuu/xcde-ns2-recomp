@@ -104,4 +104,12 @@ uint64_t fault_address();
 // Non-destructive aside from a transient reservation, never commits.
 bool probe_free(uint64_t addr, uint64_t size);
 
+// Commit `size` bytes of anonymous memory at any host address (host-chosen). Returns nullptr on failure.
+// The result is released with alloc_anywhere_free.
+void* alloc_anywhere(uint64_t size);
+void alloc_anywhere_free(void* p, uint64_t size);
+
+// The base address of the main executable image (for building near-offset thunks).
+uint64_t image_base();
+
 }  // namespace nxrt::plat

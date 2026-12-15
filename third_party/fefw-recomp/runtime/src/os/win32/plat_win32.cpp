@@ -91,6 +91,18 @@ bool unmap_anywhere(void* view, uint64_t) {
     return view && UnmapViewOfFile(view) != 0;
 }
 
+void* alloc_anywhere(uint64_t size) {
+    return VirtualAlloc(nullptr, static_cast<SIZE_T>(size), MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN, PAGE_READWRITE);
+}
+
+void alloc_anywhere_free(void* p, uint64_t) {
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+}
+
+uint64_t image_base() {
+    return reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+}
+
 void section_destroy() {
     // Windows destroys the section when its last view unmaps; nothing extra to close besides the stored handle.
     const uint64_t sec = g_win32_section.exchange(0, std::memory_order_relaxed);
