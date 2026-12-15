@@ -13,7 +13,12 @@
 // [sched] place_log = 1 logs every registered host thread's ideal processor once the game runs (diagnostic).
 // A placer thread looks for the named threads in the diag registry every 2 s for the first 120 s (the render thread starts with the
 // first NVN device), applies the setting once to each, and exits.
-#include <windows.h>
+#include "win_compat.h"
+#include "../os/host_prims.h"
+#ifndef _WIN32
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 #include <cctype>
 #include <cstdlib>
@@ -30,7 +35,8 @@
 namespace nxrt::kernel {
 namespace {
 
-// The physical-core mask (all SMT siblings) holding processor `p` of group 0; just that bit when the call fails.
+// The physical-core mask (all SMT siblings) holding processor `p`; just that bit when the topology is unknown.
+#ifdef _WIN32
 uint64_t phys_core_of(int p) {
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
@@ -47,6 +53,22 @@ uint64_t phys_core_of(int p) {
     }
     return 1ull << p;
 }
+#else
+uint64_t phys_core_of(int p) {
+    char path[96];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", p);
+    FILE* f = fopen(path, "r");
+    if (!f) return 1ull << p;
+    unsigned lo = 0, hi = 0;
+    int n = fscanf(f, "%u-%u", &lo, &hi);
+    fclose(f);
+    if (n < 1) return 1ull << p;
+    if (n == 1) hi = lo;
+    uint64_t m = 0;
+    for (unsigned c = lo; c <= hi && c < 64; c++) m |= 1ull << c;
+    return m ? m : (1ull << p);
+}
+#endif
 
 int low_bit(uint64_t m) {
     for (int b = 0; b < 64; b++)
@@ -54,12 +76,15 @@ int low_bit(uint64_t m) {
     return 0;
 }
 
+#ifdef _WIN32
 int ideal_of(HANDLE h) {
     PROCESSOR_NUMBER pn{};
     return GetThreadIdealProcessorEx(h, &pn) ? pn.Number : -1;
 }
+#endif
 
 void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
+#ifdef _WIN32
     HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, r.host_tid);
     if (!h) {
         NXLOG_W("sched", "render_place: cannot open %s (tid %u): error %lu", r.name.c_str(), r.host_tid, GetLastError());
@@ -83,7 +108,7 @@ void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
             }
         }
     } else {
-        const uint64_t m = _strtoui64(how.c_str(), nullptr, 16);
+        const uint64_t m = std::strtoull(how.c_str(), nullptr, 16);
         if (m) aff = m, ideal = low_bit(m);
     }
     if (!aff || ideal < 0) {
@@ -102,13 +127,22 @@ void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
     NXLOG_I("sched", "render_place = %s: %s (tid %u) ideal processor %d -> %d, affinity %llx%s", how.c_str(), r.name.c_str(), r.host_tid, before, ideal_of(h),
             (unsigned long long)aff, dedicated ? " (dedicated core, above_normal)" : "");
     CloseHandle(h);
+#else
+    // POSIX: only the calling thread's affinity can change (pthread_setaffinity_np takes a pthread_t, which other
+    // threads' ids cannot form portably). Render placement is therefore limited to logging; the mask is applied if
+    // the ThreadRecord carries a host_handle (pthread_t) — it does not on POSIX (diag keeps it null).
+    (void)r;
+    (void)how;
+    (void)si;
+    NXLOG_W("sched", "render_place: per-thread placement needs the registry handle (unsupported on POSIX)");
+#endif
 }
 
 void placer(std::string how, bool log) {
     std::unordered_set<uint32_t> done;
     bool logged = false;
     for (int i = 0; i < 60; i++) {
-        Sleep(2000);
+        os::host_sleep_ms(2000);
         const SchedInfo si = sched_info();
         if (!si.active) return;
         const std::vector<ThreadRecord> recs = diag_threads();
@@ -117,6 +151,7 @@ void placer(std::string how, bool log) {
                 if (r.name == "nvn-render" && done.insert(r.host_tid).second) place(r, how, si);
         if (log && !logged && i >= 14) {        // ~30 s in: the game's threads and the runtime's pools exist
             logged = true;
+#ifdef _WIN32
             std::string line;
             for (const ThreadRecord& r : recs) {
                 HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, r.host_tid);
@@ -127,6 +162,9 @@ void placer(std::string how, bool log) {
                 CloseHandle(h);
             }
             NXLOG_I("sched", "host threads (name=ideal processor/priority):%s", line.c_str());
+#else
+            NXLOG_I("sched", "host threads: per-thread ideal/priority reporting is Windows-only");
+#endif
         }
         if ((how == "off" || !done.empty()) && (!log || logged)) return;
     }

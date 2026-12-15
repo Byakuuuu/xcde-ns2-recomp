@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Internal to src/kernel: state shared by thread.cpp, kernel_sync.cpp and svc_thread.cpp.
 #pragma once
-#include <windows.h>
+
+#include "../os/host_prims.h"
 
 #include "nxrt/kernel.h"
 
 namespace nxrt::kernel::detail {
 
-static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*), "KThread::cv_storage holds one CONDITION_VARIABLE");
-inline CONDITION_VARIABLE* thread_cv(KThread& t) { return reinterpret_cast<CONDITION_VARIABLE*>(&t.cv_storage[0]); }
+using os::host_cv_t;
+
+// KThread::cv_storage holds one host_cv_t, sizeof(void*) on Windows, bigger on POSIX — sized in nxrt/kernel.h.
+inline host_cv_t* thread_cv(KThread& t) { return reinterpret_cast<host_cv_t*>(&t.cv_storage[0]); }
 
 void sync_reset();                       // forget every wait queue (kernel_sync.cpp)
 void thread_mark_exited(KThread& t);     // marks exited under the kernel lock and wakes WaitSynchronization waiters (kernel_sync.cpp)
-extern SRWLOCK g_k;                      // the "kernel lock": wait queues and wait state of every thread
+extern os::srwlock_t g_k;                // the "kernel lock": wait queues and wait state of every thread
 // Blocks the calling thread on its own condition variable with g_k held until t.wake or the deadline (ns, < 0 = forever).
 // kind (for [kernel] wait_stats): 0 WaitForAddress, 1 ArbitrateLock, 2 WaitProcessWideKeyAtomic.
 bool block_on_wake(KThread& t, int64_t timeout_ns, int kind = 0);

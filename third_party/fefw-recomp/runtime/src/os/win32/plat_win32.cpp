@@ -184,6 +184,27 @@ int64_t perf_counter_ns() {
     return secs * 1000000000LL + static_cast<int64_t>(static_cast<double>(rem) * 1e9 / static_cast<double>(freq.QuadPart));
 }
 
+int64_t perf_counter_hz() {
+    static const LARGE_INTEGER freq = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    return freq.QuadPart;
+}
+
+uint64_t thread_cpu_ns() {
+    FILETIME created{}, exited{}, kernel_time{}, user_time{};
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel_time, &user_time)) return 0;
+    auto to_u64 = [](const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    const uint64_t t100ns = to_u64(kernel_time) + to_u64(user_time);
+    return t100ns * 100ull;   // FILETIME is 100 ns units
+}
+
+int current_core() {
+    return static_cast<int>(GetCurrentProcessorNumber());
+}
+
 // ---- crash / SEH ----
 
 namespace {

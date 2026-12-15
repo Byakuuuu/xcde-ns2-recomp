@@ -11,7 +11,9 @@
 // the disable count), so the lock word and the TLS field look exactly as they do on the console.
 //
 // Config: [sched] busy_mutex_hle (env NXRT_SCHED_BUSY_MUTEX_HLE), default on; off leaves the SDK code in charge.
-#include <windows.h>
+#include "win_compat.h"
+#include "../os/host_prims.h"
+#include "../os/plat.h"
 
 #include <atomic>
 #include <cstdint>
@@ -38,9 +40,9 @@ void lock_busy_mutex(::Ctx* c) {
     for (uint32_t spins = 0;; spins++) {
         uint32_t expected = 0;
         if (word->load(std::memory_order_relaxed) == 0 && word->compare_exchange_weak(expected, 1, std::memory_order_acquire)) break;
-        if (spins < 64) YieldProcessor();
+        if (spins < 64) plat::cpu_relax();
         else if (spins < 20000) yield_host();
-        else Sleep(1);
+        else os::host_sleep_ms(1);
     }
     *disable = static_cast<uint16_t>(held + 1);
 }
@@ -50,7 +52,7 @@ void lock_busy_mutex(::Ctx* c) {
 void spin_hint(int kind) {
     thread_local uint32_t n = 0;
     if (kind == 1 || (++n & 63) == 0) yield_host();
-    else YieldProcessor();
+    else plat::cpu_relax();
 }
 
 }  // namespace

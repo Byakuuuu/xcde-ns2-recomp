@@ -6,7 +6,9 @@
 // If main's waits mostly see every worker of a pool busy, the pool is saturated and more workers would shorten them; if they see one or
 // two, main waits on a chain of jobs and more workers cannot help.
 // The guest threads also take the game's names (Basic_Worker1, ...) in the log while this is on.
-#include <windows.h>
+#include "win_compat.h"
+#include "../os/host_prims.h"
+#include "../os/plat.h"
 
 #include <atomic>
 #include <cstdio>
@@ -40,9 +42,7 @@ struct Waker { uint64_t n[3] = {}, ticks[3] = {}; };
 std::unordered_map<std::string, Waker> g_wakers;   // g_k: who woke main, per kind, and how long main had been blocked
 
 int64_t qpc() {
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return c.QuadPart;
+    return plat::perf_counter_ns();
 }
 
 struct Hist {
@@ -53,22 +53,14 @@ struct Hist {
 int64_t g_period_s = 0;
 
 void sampler() {
-    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
     Hist h[4];   // main blocked on an address, on a mutex, on a condition variable; main running
     uint64_t total = 0;
-    LARGE_INTEGER f, t0, now;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&t0);
+    int64_t t0 = plat::perf_counter_ns();
     for (;;) {
-        if (timer) {
-            LARGE_INTEGER due;
-            due.QuadPart = -2500;   // 250 us
-            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-            WaitForSingleObject(timer, INFINITE);
-        } else {
-            Sleep(1);
-        }
+        os::host_sleep_us(250);   // 250 us sample period
         if (g_members[1].load(std::memory_order_relaxed) == 0) continue;   // main not tagged yet
         const int k = g_main_kind.load(std::memory_order_relaxed);
         Hist& x = h[k < 0 ? 3 : (k > 2 ? 0 : k)];
@@ -79,9 +71,8 @@ void sampler() {
             r = r < 0 ? 0 : (r > 8 ? 8 : r);
             x.run[g][r]++;
         }
-        QueryPerformanceCounter(&now);
-        if (now.QuadPart - t0.QuadPart < g_period_s * f.QuadPart) continue;
-        t0 = now;
+        if (plat::perf_counter_ns() - t0 < g_period_s * 1000000000LL) continue;
+        t0 = plat::perf_counter_ns();
         static const char* const kWhat[4] = {"main waits on an address", "main waits on a mutex", "main waits on a cv", "main runs"};
         std::string out;
         char b[256];
@@ -111,9 +102,9 @@ void sampler() {
         NXLOG_I("kernel", "%s", out.c_str());
         {   // who main waited for
             std::unordered_map<std::string, Waker> w;
-            AcquireSRWLockExclusive(&detail::g_k);
+            os::srw_ex(&detail::g_k);
             w.swap(g_wakers);
-            ReleaseSRWLockExclusive(&detail::g_k);
+            os::srw_ex_done(&detail::g_k);
             std::vector<std::pair<std::string, Waker>> v(w.begin(), w.end());
             auto tot = [](const Waker& x) { return x.ticks[0] + x.ticks[1] + x.ticks[2]; };
             std::sort(v.begin(), v.end(), [&](const auto& a, const auto& b) { return tot(a.second) > tot(b.second); });
@@ -121,14 +112,14 @@ void sampler() {
             for (size_t i = 0; i < v.size() && i < 10; i++) {
                 const Waker& x = v[i].second;
                 std::snprintf(b, sizeof b, "%s %s: address %llu %.1f ms, mutex %llu %.1f ms, cv %llu %.1f ms", i ? ";" : "", v[i].first.c_str(),
-                              (unsigned long long)x.n[0], x.ticks[0] * 1000.0 / f.QuadPart, (unsigned long long)x.n[1], x.ticks[1] * 1000.0 / f.QuadPart,
-                              (unsigned long long)x.n[2], x.ticks[2] * 1000.0 / f.QuadPart);
+                              (unsigned long long)x.n[0], x.ticks[0] / 1e6, (unsigned long long)x.n[1], x.ticks[1] / 1e6,
+                              (unsigned long long)x.n[2], x.ticks[2] / 1e6);
                 line += b;
             }
             NXLOG_I("kernel", "main woken in %llds by (blocked time ended by each waker):%s", static_cast<long long>(g_period_s), line.c_str());
             const uint64_t nc = g_k_contended.exchange(0), wt = g_k_wait_ticks.exchange(0);
             NXLOG_I("kernel", "kernel lock (g_k) in %llds: %llu contended acquisitions, %.1f ms waiting in all (%.1f us each)", static_cast<long long>(g_period_s),
-                    (unsigned long long)nc, wt * 1000.0 / f.QuadPart, nc ? wt * 1e6 / f.QuadPart / nc : 0.0);
+                    (unsigned long long)nc, wt / 1e6, nc ? wt / 1e3 / nc : 0.0);
         }
         for (Hist& y : h) y = Hist{};
         total = 0;
@@ -170,10 +161,10 @@ void occ_name(KThread& t, const char* game_name) {
 }
 
 void occ_lock_contended() {
-    const int64_t t0 = qpc();
-    AcquireSRWLockExclusive(&detail::g_k);
+    const int64_t t0 = plat::perf_counter_ns();
+    os::srw_ex(&detail::g_k);
     g_k_contended.fetch_add(1, std::memory_order_relaxed);
-    g_k_wait_ticks.fetch_add(static_cast<uint64_t>(qpc() - t0), std::memory_order_relaxed);
+    g_k_wait_ticks.fetch_add(static_cast<uint64_t>(plat::perf_counter_ns() - t0), std::memory_order_relaxed);
 }
 
 void occ_main_woken() {
@@ -183,7 +174,7 @@ void occ_main_woken() {
     const char* name = w ? w->name.c_str() : log_thread_name();
     Waker& x = g_wakers[name && *name ? name : "host"];
     x.n[k]++;
-    x.ticks[k] += static_cast<uint64_t>(qpc() - g_main_t0);
+    x.ticks[k] += static_cast<uint64_t>(plat::perf_counter_ns() - g_main_t0);
 }
 
 void install_occupancy() {

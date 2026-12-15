@@ -90,6 +90,18 @@ void thread_sleep_ms(uint32_t ms);
 // Monotonic nanoseconds since an arbitrary epoch, never backward, ~1 MHz or finer.
 int64_t perf_counter_ns();
 inline int64_t perf_ns() { return perf_counter_ns(); }   // short alias used by hot call sites
+// Ticks per second of perf_counter_ns (never 0).
+int64_t perf_counter_hz();
+// Pause hint for short spinning loops (PAUSE on x86, yield on ARM); memory ordering is not implied.
+inline void cpu_relax() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#else
+    asm volatile("");
+#endif
+}
 
 // ---- crash / SEH ----
 // Runs `body(arg)`; returns what happened. On Windows this wraps __try/__except on a dedicated filter chain;
@@ -111,5 +123,10 @@ void alloc_anywhere_free(void* p, uint64_t size);
 
 // The base address of the main executable image (for building near-offset thunks).
 uint64_t image_base();
+
+// CPU time the calling host thread has used, in nanoseconds (0 when unknown).
+uint64_t thread_cpu_ns();
+// The core the calling thread is currently on (-1 when unknown).
+int current_core();
 
 }  // namespace nxrt::plat

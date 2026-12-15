@@ -11,8 +11,18 @@
 // thread's ideal processor and lets it run on any processor of a wide pool (every usable processor except the physical core of processor 0, where
 // most DPC and interrupt work lands): the p2 soak's 100+ ms stalls were ready threads pinned to one busy processor while the machine sat idle
 // (debug note 422: idle 2000+ ms of CPU in the 100 ms window, one thread of ours holding the processor the whole window). Under soft, threads
-// of one console core may run at the same time and GetCurrentProcessorNumber answers the thread's ideal core.
-#include <windows.h>
+// of one console core may run at the same time and the current core answers the thread's ideal core.
+#include "win_compat.h"
+#include "../os/host_prims.h"
+#include "../os/plat.h"
+#ifndef _WIN32
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/file.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <cctype>
 #include <cstdio>
@@ -34,7 +44,14 @@ namespace {
 std::mutex g_lock;
 bool g_done = false;
 SchedInfo g_info;
+#ifdef _WIN32
 HANDLE g_slot_mutex = nullptr;
+#else
+int g_slot_fd = -1;   // flock descriptor standing in for the named mutex
+#endif
+
+// --- host topology -------------------------------------------------------
+#ifdef _WIN32
 
 // The physical cores of processor group 0 inside `proc`, fastest first (a hybrid CPU reports a higher EfficiencyClass for its performance cores), each
 // as the mask of ONE hardware thread of the core (its lowest): a guest thread never shares a core with another guest thread, and never lands on an
@@ -61,58 +78,50 @@ std::vector<uint64_t> cores_fastest_first(uint64_t proc, bool full = false) {
     return out;
 }
 
-// On hybrid CPUs (e.g. Intel Alder/Raptor Lake P+E cores), returns the mask of all logical threads belonging to the
-// highest EfficiencyClass physical cores inside `proc`, and sets `phys_count` to the number of such physical cores.
-// Returns 0 on uniform CPUs or when the query fails.
-uint64_t perf_cores_mask(uint64_t proc, size_t* phys_count) {
-    *phys_count = 0;
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (!len) return 0;
-    std::vector<uint8_t> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) return 0;
-    int min_eff = 255, max_eff = -1;
-    struct C { int eff; uint64_t mask; };
-    std::vector<C> cores;
-    for (DWORD off = 0; off < len;) {
-        auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-        if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount >= 1 && e->Processor.GroupMask[0].Group == 0) {
-            const uint64_t m = static_cast<uint64_t>(e->Processor.GroupMask[0].Mask) & proc;
-            if (m) {
-                const int eff = e->Processor.EfficiencyClass;
-                min_eff = std::min(min_eff, eff);
-                max_eff = std::max(max_eff, eff);
-                cores.push_back({eff, m});
-            }
-        }
-        off += e->Size;
+#else   // POSIX: topology from /sys/devices/system/cpu; Linux exposes no efficiency class, so every core ties at 0.
+
+std::vector<uint64_t> read_sibling_masks(uint64_t proc) {
+    std::vector<uint64_t> out;
+    for (int cpu = 0; cpu < 1024; cpu++) {
+        char path[96];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        unsigned lo = 0, hi = 0;
+        int n = fscanf(f, "%u-%u", &lo, &hi);
+        if (n < 1) { fclose(f); continue; }
+        if (n == 1) hi = lo;
+        fclose(f);
+        uint64_t m = 0;
+        for (unsigned c2 = lo; c2 <= hi && c2 < 64; c2++) m |= 1ull << c2;
+        m &= proc;
+        if (m) out.push_back(m);
     }
-    if (max_eff <= min_eff) return 0;   // uniform CPU: nothing to filter
-    uint64_t out = 0;
-    size_t n = 0;
-    for (const C& c : cores) {
-        if (c.eff == max_eff) { out |= c.mask; ++n; }
-    }
-    *phys_count = n;
+    // One entry per physical core: drop duplicates (siblings repeat the same mask).
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
 }
 
-// The processors of the physical core that holds processor 0 of group 0 (processor 0 and its SMT siblings). 1 when the call fails.
-uint64_t cpu0_core_mask() {
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (!len) return 1;
-    std::vector<uint8_t> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) return 1;
-    for (DWORD off = 0; off < len;) {
-        auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-        if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount >= 1 && e->Processor.GroupMask[0].Group == 0 &&
-            (e->Processor.GroupMask[0].Mask & 1))
-            return static_cast<uint64_t>(e->Processor.GroupMask[0].Mask);
-        off += e->Size;
-    }
-    return 1;
+std::vector<uint64_t> cores_fastest_first(uint64_t proc, bool full = false) {
+    std::vector<uint64_t> ms = read_sibling_masks(proc);
+    if (full) return ms;
+    std::vector<uint64_t> out;
+    for (uint64_t m : ms) out.push_back(m & (~m + 1));
+    return out;
 }
+
+uint64_t perf_cores_mask(uint64_t, size_t* phys_count) {
+    *phys_count = 0;
+    return 0;   // uniform CPU on POSIX: no efficiency class to filter on
+}
+
+uint64_t cpu0_core_mask() {
+    std::vector<uint64_t> ms = read_sibling_masks(1);
+    return ms.empty() ? 1 : ms[0] & 1 ? ms[0] : 1;
+}
+
+#endif
 
 int lowest_bit(uint64_t m) {
     for (int b = 0; b < 64; b++)
@@ -120,18 +129,50 @@ int lowest_bit(uint64_t m) {
     return 0;
 }
 
-// Slot k = the n fastest cores not taken by a lower slot (a named mutex per slot, held while the process lives). Slots of 3 and of 6
-// cores have separate names, so a Switch 1 and a Switch 2 process side by side may overlap; two of one kind never do.
+// Slot k = the n fastest cores not taken by a lower slot (a per-slot lock, held while the process lives). Slots of 3 and of 6
+// cores are separate, so a Switch 1 and a Switch 2 process side by side may overlap; two of one kind never do.
+#ifdef _WIN32
+#define SLOT_RELEASE() do { if (g_slot_mutex) { CloseHandle(g_slot_mutex); g_slot_mutex = nullptr; } } while (0)
+uint64_t slot_try_open(const char* name, HANDLE* out) {
+    HANDLE m = CreateMutexA(nullptr, FALSE, name);
+    if (!m) return false;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(m); return false; }
+    *out = m;
+    return true;
+}
+#else
+#define SLOT_RELEASE() do { if (g_slot_fd >= 0) { close(g_slot_fd); g_slot_fd = -1; } } while (0)
+// flock on /tmp/nxrt_<name>.lock: the fd is held for the process's lifetime, released by close at exit or reset.
+bool slot_try_open(const char* name, int* out) {
+    char path[128];
+    snprintf(path, sizeof path, "/tmp/nxrt_%s.lock", name);
+    int fd = open(path, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return false;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return false;
+    }
+    *out = fd;
+    return true;
+}
+#endif
+
 uint64_t take_core_slot(const std::vector<uint64_t>& cores, size_t n, int* slot_out) {
     for (size_t k = 0; k + n <= cores.size(); k += n) {
         char name[64];
-        if (n == 3) snprintf(name, sizeof name, "Local\\nxrt_core_slot_%zu", k / n);
-        else snprintf(name, sizeof name, "Local\\nxrt_core_slot%zu_%zu", n, k / n);
-        HANDLE m = CreateMutexA(nullptr, FALSE, name);
-        if (!m) break;
-        if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(m); continue; }
+        if (n == 3) snprintf(name, sizeof name, "core_slot_%zu", k / n);
+        else snprintf(name, sizeof name, "core_slot%zu_%zu", n, k / n);
+#ifdef _WIN32
+        HANDLE m = nullptr;
+        if (!slot_try_open(name, &m)) break;
         if (g_slot_mutex) CloseHandle(g_slot_mutex);
         g_slot_mutex = m;
+#else
+        int fd = -1;
+        if (!slot_try_open(name, &fd)) break;
+        if (g_slot_fd >= 0) close(g_slot_fd);
+        g_slot_fd = fd;
+#endif
         uint64_t mask = 0;
         for (size_t i = 0; i < n; ++i) mask |= cores[k + i];
         *slot_out = static_cast<int>(k / n);
@@ -141,7 +182,7 @@ uint64_t take_core_slot(const std::vector<uint64_t>& cores, size_t n, int* slot_
     return 0;
 }
 
-// The first free slot of six processors counted from the top of `proc` (a named mutex per slot, held while the process lives), so
+// The first free slot of six processors counted from the top of `proc` (a per-slot lock, held while the process lives), so
 // several games or test processes running side by side do not share processors. One process alone takes slot 0.
 uint64_t take_slot(uint64_t proc, int* slot_out) {
     int bits[64], nb = 0;
@@ -150,12 +191,18 @@ uint64_t take_slot(uint64_t proc, int* slot_out) {
     const int per = 2 * (game::info().platform == game::Platform::Switch2 ? 6 : 3);   // two hardware threads per console core
     for (int k = 0; k < nb / per; k++) {
         char name[64];
-        snprintf(name, sizeof name, "Local\\nxrt_console_cores_%d", k);
-        HANDLE m = CreateMutexA(nullptr, FALSE, name);
-        if (!m) break;
-        if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(m); continue; }
+        snprintf(name, sizeof name, "console_cores_%d", k);
+#ifdef _WIN32
+        HANDLE m = nullptr;
+        if (!slot_try_open(name, &m)) break;
         if (g_slot_mutex) CloseHandle(g_slot_mutex);
         g_slot_mutex = m;
+#else
+        int fd = -1;
+        if (!slot_try_open(name, &fd)) break;
+        if (g_slot_fd >= 0) close(g_slot_fd);
+        g_slot_fd = fd;
+#endif
         uint64_t mask = 0;
         for (int i = per * k; i < per * k + per; i++) mask |= 1ull << bits[i];
         *slot_out = k;
@@ -195,15 +242,25 @@ void init_locked() {
     for (char& ch : aff) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (aff != "soft" && aff != "strict") NXLOG_W("sched", "[sched] affinity = %s is not soft or strict: soft", aff.c_str());
     g_info.soft = aff != "strict";
+#ifdef _WIN32
     DWORD_PTR proc = 0, sys = 0;
     GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
     uint64_t usable = proc;
+#else
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) != 0) CPU_SET(0, &set);
+    uint64_t usable = 0;
+    for (int b = 0; b < 64 && b < CPU_SETSIZE; b++)
+        if (CPU_ISSET(b, &set)) usable |= 1ull << b;
+#endif
+    uint64_t sys_all = usable;   // POSIX has no wider system mask; [sched] host_cpus may only narrow it
     std::string cpus = config_get_str("sched", "host_cpus", "");
     int slot = -1;
     if (!cpus.empty()) {
-        uint64_t want = _strtoui64(cpus.c_str(), nullptr, 16);
+        uint64_t want = std::strtoull(cpus.c_str(), nullptr, 16);
         if (want & usable) usable &= want;
-        NXLOG_I("sched", "host_cpus %s: using processors %llx of %llx", cpus.c_str(), (unsigned long long)usable, (unsigned long long)proc);
+        NXLOG_I("sched", "host_cpus %s: using processors %llx of %llx", cpus.c_str(), (unsigned long long)usable, (unsigned long long)sys_all);
     } else if (g_info.soft) {                   // soft: leave the physical core of processor 0 (DPCs, interrupts) out when enough remain
         const uint64_t trimmed = usable & ~cpu0_core_mask();
         if (cores_fastest_first(trimmed).size() >= static_cast<size_t>(nc)) usable = trimmed;
@@ -290,12 +347,13 @@ void sched_reset_for_tests() {
     std::lock_guard<std::mutex> lk(g_lock);
     g_done = false;
     g_info = SchedInfo{};
-    if (g_slot_mutex) { CloseHandle(g_slot_mutex); g_slot_mutex = nullptr; }     // so the next sched_info() can take the same slot again
+    SLOT_RELEASE();     // so the next sched_info() can take the same slot again
 }
 
 // nn::os priorities run 0 (highest) .. 31 (lowest); HOS priority = nn::os + 28. Six bands under the model:
 // <= 4, 5..8, 9..15, 16, 17, 18..31 (smo: 17 against 18 on one core decided a use-after-free race in 2 of 91 stage-entry runs).
 int sched_host_priority(int hos_prio) {
+#ifdef _WIN32
     const int nn = hos_prio - 28;
     if (sched_info().active) {
         if (nn <= 4) return THREAD_PRIORITY_TIME_CRITICAL;
@@ -310,9 +368,28 @@ int sched_host_priority(int hos_prio) {
     if (nn == 16) return THREAD_PRIORITY_NORMAL;
     if (nn <= 27) return THREAD_PRIORITY_BELOW_NORMAL;
     return THREAD_PRIORITY_LOWEST;
+#else
+    // POSIX: priority rides on nice. The bands map to nice offsets; negative nice needs privileges, so the
+    // highest band targets -5 and falls back silently when setpriority refuses.
+    const int nn = hos_prio - 28;
+    if (sched_info().active) {
+        if (nn <= 4) return -5;
+        if (nn <= 8) return -3;
+        if (nn <= 15) return -1;
+        if (nn == 16) return 0;
+        if (nn == 17) return 3;
+        return 5;
+    }
+    if (nn <= 4) return -3;
+    if (nn <= 15) return -1;
+    if (nn == 16) return 0;
+    if (nn <= 27) return 3;
+    return 5;
+#endif
 }
 
 void sched_set_process_priority(bool interactive) {
+#ifdef _WIN32
     // Request 1 ms Windows scheduler timer resolution (matching NS1 xc2-recomp's timer_1ms = 1) for tighter frame pacing and waits.
     static std::once_flag timer_once;
     std::call_once(timer_once, [] {
@@ -334,12 +411,28 @@ void sched_set_process_priority(bool interactive) {
     if (!cls) return;
     if (SetPriorityClass(GetCurrentProcess(), cls)) NXLOG_I("sched", "process priority class: %s", cls == HIGH_PRIORITY_CLASS ? "high" : cls == ABOVE_NORMAL_PRIORITY_CLASS ? "above normal" : "normal");
     else NXLOG_W("sched", "SetPriorityClass failed, error %lu", static_cast<unsigned long>(GetLastError()));
+#else
+    // POSIX: raise our nice by the requested class (negative needs privileges, else it stays as-is).
+    std::string v = config_get_str("sched", "priority_class", "auto");
+    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    int nice = 0;
+    if (v == "high") nice = -10;
+    else if (v == "above_normal" || v == "above") nice = -5;
+    else if (v == "normal") nice = 0;
+    else if (v == "auto") nice = interactive ? -10 : 0;
+    else NXLOG_W("sched", "[sched] priority_class = %s is not auto, high, above_normal or normal: left alone", v.c_str());
+    if (nice < 0) {
+        int cur = getpriority(PRIO_PROCESS, 0);
+        if (cur >= 0 && setpriority(PRIO_PROCESS, 0, cur + nice) == 0)
+            NXLOG_I("sched", "process nice set to %d", cur + nice);
+    }
+#endif
 }
 
 void yield_host() {
     KThread* t = current_thread();
-    if (t && t->aged.load(std::memory_order_relaxed)) YieldProcessor();   // aged: a hand-over would give its time slice to the program that starves it
-    else SwitchToThread();
+    if (t && t->aged.load(std::memory_order_relaxed)) plat::cpu_relax();   // aged: a hand-over would give its time slice to the program that starves it
+    else sched_yield();
 }
 
 int sched_current_core() {
@@ -351,19 +444,27 @@ int sched_current_core() {
         return t->core_mask ? lowest_bit(t->core_mask) : 0;
     }
     if (si.active) {
+#ifdef _WIN32
         PROCESSOR_NUMBER pn{};
         GetCurrentProcessorNumberEx(&pn);
         if (pn.Group == 0)
             for (int i = 0; i < si.cores; i++)
                 if (si.host_masks[i] >> pn.Number & 1) return i;
+#else
+        const int cpu = plat::current_core();
+        if (cpu >= 0)
+            for (int i = 0; i < si.cores; i++)
+                if (si.host_masks[i] >> cpu & 1) return i;
+#endif
     }
     return t ? (t->ideal_core >= 0 ? t->ideal_core : 0) : 0;
 }
 
 void sched_apply(KThread& t) {
-    HANDLE h = static_cast<HANDLE>(t.host_handle);
-    if (!h) return;
+    if (!t.host_handle) return;
     SchedInfo si = sched_info();
+#ifdef _WIN32
+    HANDLE h = static_cast<HANDLE>(t.host_handle);
     if (si.active && si.soft) {
         // The pool as affinity, the console core's processor as the ideal one: Windows runs the thread there when it is free and on any idle
         // processor of the pool otherwise, instead of leaving it ready behind whatever holds that one processor.
@@ -386,6 +487,30 @@ void sched_apply(KThread& t) {
         t.host_affinity.store(m, std::memory_order_relaxed);
     }
     SetThreadPriority(h, sched_host_priority(t.prio));
+#else
+    pthread_t h = reinterpret_cast<pthread_t>(t.host_handle);
+    uint64_t m = 0;
+    if (si.active) {
+        if (si.soft)
+            m = si.pool;
+        else {
+            for (int i = 0; i < 16; i++)            // a core the model lacks (core 3..5 under a 3-core model) shares a host processor
+                if (t.core_mask >> i & 1) m |= si.host_masks[i % si.cores];
+            if (!m) m = si.host_masks[0];
+        }
+    }
+    if (m) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int b = 0; b < 64; b++)
+            if (m >> b & 1) CPU_SET(b, &set);
+        pthread_setaffinity_np(h, sizeof set, &set);
+        t.host_affinity.store(m, std::memory_order_relaxed);
+    }
+    // Priority: POSIX has no per-thread nice. Under the console model the affinity bands already serialize the
+    // cores; the priority bands only take effect process-wide through sched_set_process_priority's nice.
+    (void)sched_host_priority(t.prio);
+#endif
 }
 
 }  // namespace nxrt::kernel

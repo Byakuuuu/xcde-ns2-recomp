@@ -3,7 +3,7 @@
 // and ask for cores are wrapped: each call is logged with its arguments and the guest backtrace of the caller, then the SDK's own code
 // runs unchanged (the wrapper calls the lifted SDK function). svcCreateThread tags the guest thread it makes with the nn::os call that
 // asked for it, so the log ties ThreadType pointers, names and the runtime's guest-<id> names together (notes/threads.md).
-#include <windows.h>
+#include "win_compat.h"
 
 #include <atomic>
 #include <cstdint>
@@ -185,7 +185,7 @@ void install_thread_diag() {
     const std::string at = config_get_str("sched", "core_number_at", "");
     if (!at.empty()) {
         const size_t colon = at.find(':');
-        g_core_at_ret = _strtoui64(at.c_str(), nullptr, 16);
+    g_core_at_ret = std::strtoull(at.c_str(), nullptr, 16);
         g_core_at_val = colon == std::string::npos ? 0 : std::atoi(at.c_str() + colon + 1);
     }
     if (!g_log && !occupancy_wanted() && !g_core_at_ret) return;

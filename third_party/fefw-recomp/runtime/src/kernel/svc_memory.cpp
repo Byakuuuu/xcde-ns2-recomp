@@ -2,7 +2,9 @@
 // Semantics adapted from SuperMarioWonderRecomp runtime/src/kernel.cpp and svc_process.cpp (MIT, Copyright (c) 2026 BelmanteGu); see THIRD_PARTY_NOTICES.md.
 // Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared,
 // transfer and physical memory views in the alias region. The address space and the Horizon vm map are in include/nxrt/memory.h.
-#include <windows.h>
+#include "win_compat.h"
+#include "../os/host_prims.h"
+#include "../os/plat.h"
 
 #include <bit>
 
@@ -131,7 +133,7 @@ bool in_map_region(uint64_t addr, uint64_t size) {
     return within(addr, size, kMapRegionBase, mem::kSdkBase - kMapRegionBase) || within(addr, size, mem::alias_base(), mem::kAliasSize);
 }
 
-std::map<uint64_t, uint64_t> g_reserve_base;   // window address -> base of its host reservation (differs when addr is not 64 KiB aligned)
+std::map<uint64_t, uint64_t> g_reserve_base;   // window address -> packed {reservation size << 8 | base & 0xFF} (alias_alloc fills it)
 
 // ---- gauges (include/nxrt/gauge.h): every callback takes g_mu, the lock of the state it reads ----
 // Removes its gauge when the file's statics are torn down (declared after the containers above, so it goes first).
@@ -192,8 +194,8 @@ void release_thread() {
             g_rel_busy = true;
         }
         for (uint64_t g : batch)
-            if (!VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE))
-                NXLOG_E(kTag, "UnmapPhysicalMemory: releasing %llx failed, error %lu", U(g), static_cast<unsigned long>(GetLastError()));
+            if (!plat::release(g, mem::kAllocGranularity))
+                NXLOG_E(kTag, "UnmapPhysicalMemory: releasing %llx failed", U(g));
         batch.clear();
     }
 }
@@ -214,31 +216,29 @@ void release_wait() {
 
 // Reserves and commits [addr, addr+size) at exactly addr. A host reservation starts on a 64 KiB boundary, so a page-aligned address is
 // served by reserving the enclosing 64 KiB range and committing the pages. False when any of it is taken by something else.
+// g_reserve_base packs {reservation size << 8 | base & 0xFF}: the key is the address, so only the low byte of base is lost.
 bool alias_alloc(uint64_t addr, uint64_t size) {
     const uint64_t base = addr & ~(mem::kAllocGranularity - 1);
-    const uint64_t end = (addr + size + mem::kAllocGranularity - 1) & ~(mem::kAllocGranularity - 1);
+    const uint64_t rend = (addr + size + mem::kAllocGranularity - 1) & ~(mem::kAllocGranularity - 1);
     release_wait();   // a granule unmapped just before may still be reserved
-    void* p = VirtualAlloc(reinterpret_cast<void*>(base), static_cast<SIZE_T>(end - base), MEM_RESERVE, PAGE_READWRITE);
-    if (!p) return false;
-    if (reinterpret_cast<uint64_t>(p) != base ||
-        !VirtualAlloc(reinterpret_cast<void*>(addr), static_cast<SIZE_T>(size), MEM_COMMIT, PAGE_READWRITE)) {
-        VirtualFree(p, 0, MEM_RELEASE);
+    if (!plat::reserve_at(base, rend - base)) return false;
+    if (!plat::commit(addr, size, plat::Prot::RW)) {
+        plat::release(base, rend - base);
         return false;
     }
-    g_reserve_base[addr] = base;
+    g_reserve_base[addr] = ((rend - base) << 8) | (base & 0xFF);
     return true;
 }
 
 // Releases a window made by alias_alloc (its base address, whole allocation).
 void alias_free(uint64_t addr) {
-    uint64_t base = addr;
     auto it = g_reserve_base.find(addr);
-    if (it != g_reserve_base.end()) {
-        base = it->second;
-        g_reserve_base.erase(it);
-    }
-    if (!VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE)) {
-        NXLOG_E(kTag, "VirtualFree(%llx) failed, error %lu", U(base), static_cast<unsigned long>(GetLastError()));
+    if (it == g_reserve_base.end()) return;
+    const uint64_t base = (it->second & 0xFF) | (addr & ~uint64_t(0xFF));
+    const uint64_t rsize = it->second >> 8;
+    g_reserve_base.erase(it);
+    if (!plat::release(base, rsize)) {
+        NXLOG_E(kTag, "plat::release(%llx) failed", U(base));
     }
 }
 
@@ -726,9 +726,7 @@ uint16_t page_bits(uint64_t g, uint64_t lo, uint64_t hi) {   // the pages of gra
     return static_cast<uint16_t>(((1u << n) - 1u) << first);
 }
 bool granule_free(uint64_t g) {   // nothing of the host's (or another window's) in the granule
-    MEMORY_BASIC_INFORMATION mi{};
-    if (!VirtualQuery(reinterpret_cast<void*>(g), &mi, sizeof mi)) return false;
-    return mi.State == MEM_FREE && reinterpret_cast<uint64_t>(mi.BaseAddress) + mi.RegionSize >= g + kGranule;
+    return plat::probe_free(g, kGranule);
 }
 GaugeHook gauge_physical_bytes("mem.physical_bytes", [] {   // MapPhysicalMemory pages mapped now
     std::lock_guard lk(g_mu);
@@ -773,16 +771,7 @@ void map_physical_memory(::Ctx* c) {
             // 90.5c/90.8), and on 2026-11-19 11:00 the title died at 5.4 s on 0x22d5800000 before the first frame.
             const bool host_busy = it == g_phys.end() && !granule_free(g);
             if (host_busy) {
-                MEMORY_BASIC_INFORMATION mbi{};
-                if (VirtualQuery(reinterpret_cast<const void*>(busy_page), &mbi, sizeof mbi) == sizeof mbi) {
-                    NXLOG_W(kTag,
-                            "MapPhysicalMemory: %llx is not host-free (asked %llx+%llx; host block %p+%llx alloc %p state 0x%lx protect 0x%lx type 0x%lx)",
-                            U(busy_page), U(addr), U(size), mbi.BaseAddress, static_cast<unsigned long long>(mbi.RegionSize),
-                            mbi.AllocationBase, static_cast<unsigned long>(mbi.State), static_cast<unsigned long>(mbi.Protect),
-                            static_cast<unsigned long>(mbi.Type));
-                } else {
-                    NXLOG_W(kTag, "MapPhysicalMemory: %llx is not host-free (asked %llx+%llx)", U(busy_page), U(addr), U(size));
-                }
+                NXLOG_W(kTag, "MapPhysicalMemory: %llx is not host-free (asked %llx+%llx)", U(busy_page), U(addr), U(size));
             } else {
                 const mem::VmInfo why = mem::vm_query(busy_page);
                 NXLOG_W(kTag, "MapPhysicalMemory: %llx is held by a %s block %llx+%llx (asked %llx+%llx)", U(busy_page),
@@ -809,10 +798,10 @@ void map_physical_memory(::Ctx* c) {
         const uint16_t want = page_bits(g, addr, end);
         auto it = g_phys.find(g);
         if (it == g_phys.end()) {
-            // MEM_WRITE_WATCH: the write tracker reads which pages the CPU wrote (GetWriteWatch) instead of making them read-only; a
+            // WRITE-WATCH RESERVATION: the write tracker reads which pages the CPU wrote instead of making them read-only; a
             // protection change under a live GPU import of these pages hung the NVIDIA GPU once the CPU and GPU overlapped (write_watch.cpp)
-            if (VirtualAlloc(reinterpret_cast<void*>(g), static_cast<SIZE_T>(kGranule), MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) != reinterpret_cast<void*>(g)) {
-                NXLOG_E(kTag, "MapPhysicalMemory: reserving %llx failed, error %lu", U(g), static_cast<unsigned long>(GetLastError()));
+            if (!plat::write_watch_arm(g, kGranule)) {
+                NXLOG_E(kTag, "MapPhysicalMemory: reserving %llx failed", U(g));
                 svc_ret(c, kernel::kOutOfMemory);
                 return;
             }
@@ -825,8 +814,8 @@ void map_physical_memory(::Ctx* c) {
             uint64_t n = 1;   // a run of pages committed at once
             while (i + n < kGranulePages && (add & (1u << (i + n)))) ++n;
             const uint64_t a = g + i * mem::kPage;
-            if (!VirtualAlloc(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n * mem::kPage), MEM_COMMIT, PAGE_READWRITE)) {
-                NXLOG_E(kTag, "MapPhysicalMemory: committing %llx failed, error %lu", U(a), static_cast<unsigned long>(GetLastError()));
+            if (!plat::commit(a, n * mem::kPage, plat::Prot::RW)) {
+                NXLOG_E(kTag, "MapPhysicalMemory: committing %llx failed", U(a));
                 svc_ret(c, kernel::kOutOfMemory);
                 return;
             }
@@ -880,14 +869,14 @@ void unmap_physical_memory(::Ctx* c) {
         g_phys_pages -= static_cast<uint64_t>(std::popcount(drop));
         if (it->second == 0) {
             if (defer) release_later(g);   // the host reservation goes on the release thread
-            else VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
+            else plat::release(g, kGranule);
             mem::vm_set(g, kGranule, mem::kMemFree, 0);   // the granule's other pages were free already
             g_phys.erase(it);
             continue;
         }
         for (uint64_t i = 0; i < kGranulePages; ++i)
             if (drop & (1u << i)) {
-                VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT);
+                plat::decommit(g + i * mem::kPage, mem::kPage);
                 mem::vm_set(g + i * mem::kPage, mem::kPage, mem::kMemFree, 0);
             }
     }
@@ -967,7 +956,7 @@ void svc_memory_reset_for_tests() {
     std::lock_guard lk(g_mu);
     for (auto& kv : g_windows) alias_free(kv.first);
     g_windows.clear();
-    for (auto& kv : g_phys) VirtualFree(reinterpret_cast<void*>(kv.first), 0, MEM_RELEASE);
+    for (auto& kv : g_phys) plat::release(kv.first, mem::kAllocGranularity);
     g_phys.clear();
     g_phys_pages = 0;
     g_maps.clear();

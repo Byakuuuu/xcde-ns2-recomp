@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // IPC SVCs: ConnectToNamedPort (0x1F), SendSyncRequest (0x21), SendSyncRequestWithUserBuffer (0x22). Calling convention: svc.h.
-#include <windows.h>
+#include "win_compat.h"
 
 #include "nxrt/config.h"
 #include "nxrt/ipc.h"
@@ -40,10 +40,10 @@ void log_ipc(const char* what, uint32_t session, uint64_t msg, uint32_t rc, uint
 void svc_send_sync_request(::Ctx* c) {
     const uint32_t session = static_cast<uint32_t>(c->x[0]);
     const uint64_t msg = c->tpidrro;
-    const int64_t t0 = static_cast<int64_t>(GetTickCount64());
+    const int64_t t0 = static_cast<int64_t>(::GetTickCount64());
     log_ipc("send", session, msg, 0, 0, 0);
     const uint32_t rc = ipc::send_sync_request(c, session, msg, kTlsMessageBytes);
-    log_ipc("done", session, msg, rc, 0, static_cast<int64_t>(GetTickCount64()) - t0);
+    log_ipc("done", session, msg, rc, 0, static_cast<int64_t>(::GetTickCount64()) - t0);
     svc_ret(c, rc);
 }
 

@@ -2,7 +2,8 @@
 // Thread, event, synchronisation, time and diagnostic SVCs. Semantics from the Switchbrew SVC page; structure of the handlers
 // adapted from SuperMarioWonderRecomp runtime/src/kernel.cpp svc_impl (MIT, Copyright (c) 2026 BelmanteGu; see THIRD_PARTY_NOTICES.md).
 // Argument registers (AArch64): see include/nxrt/svc.h.
-#include <windows.h>
+#include "win_compat.h"
+#include "../os/host_prims.h"
 
 #include <algorithm>
 #include <cstring>
@@ -52,7 +53,7 @@ void svc_exit_process(::Ctx* c) {
     }
     NXLOG_I("runtime", "state at svcExitProcess:\n%s", summary().c_str());
     log_flush();
-    ExitProcess(0);
+    os::host_exit(0);   // guest process exit: log everything, then leave
 }
 
 void svc_create_thread(::Ctx* c) {            // x1 entry, x2 arg, x3 stack top, w4 priority, w5 core -> x1 handle
@@ -271,8 +272,8 @@ void svc_break(::Ctx* c) {
     if (notify_only) return;
     NXLOG_I("runtime", "state at svcBreak:\n%s", summary().c_str());
     log_flush();
-    RaiseException(0xE0000003, EXCEPTION_NONCONTINUABLE, 0, nullptr);
-    TerminateProcess(GetCurrentProcess(), 2);
+    os::host_break();   // guest aborted: raise through the crash handler so it prints the guest context
+}
 }
 
 void svc_output_debug_string(::Ctx* c) {       // x0 pointer, x1 length
@@ -288,42 +289,49 @@ void svc_output_debug_string(::Ctx* c) {       // x0 pointer, x1 length
 void svc_return_from_exception(::Ctx* c) {
     NXLOG_E("svc", "svcReturnFromException(0x%llx): guest exception handlers are not supported", (unsigned long long)X(c, 0));
     log_flush();
-    RaiseException(0xE0000003, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+    os::host_break();
+}
+
+// The handlers live in this anonymous namespace; svc_register_thread_group_real below shares it, so the names
+// resolve everywhere. The public entry point at the bottom forwards to it.
+
+namespace {
+
+void svc_register_thread_group_real() {
+    nxrt::svc_register(0x07, svc_exit_process);
+    nxrt::svc_register(0x08, svc_create_thread);
+    nxrt::svc_register(0x09, svc_start_thread);
+    nxrt::svc_register(0x0A, svc_exit_thread);
+    nxrt::svc_register(0x0B, svc_sleep_thread);
+    nxrt::svc_register(0x0C, svc_get_thread_priority);
+    nxrt::svc_register(0x0D, svc_set_thread_priority);
+    nxrt::svc_register(0x0E, svc_get_thread_core_mask);
+    nxrt::svc_register(0x0F, svc_set_thread_core_mask);
+    nxrt::svc_register(0x10, svc_get_current_processor_number);
+    nxrt::svc_register(0x11, svc_signal_event);
+    nxrt::svc_register(0x12, svc_clear_event);
+    nxrt::svc_register(0x16, svc_close_handle);
+    nxrt::svc_register(0x17, svc_reset_signal);
+    nxrt::svc_register(0x18, svc_wait_synchronization);
+    nxrt::svc_register(0x19, svc_cancel_synchronization);
+    nxrt::svc_register(0x1A, svc_arbitrate_lock);
+    nxrt::svc_register(0x1B, svc_arbitrate_unlock);
+    nxrt::svc_register(0x1C, svc_wait_pwk);
+    nxrt::svc_register(0x1D, svc_signal_pwk);
+    nxrt::svc_register(0x1E, svc_get_system_tick);
+    nxrt::svc_register(0x26, svc_break);
+    nxrt::svc_register(0x27, svc_output_debug_string);
+    nxrt::svc_register(0x28, svc_return_from_exception);
+    nxrt::svc_register(0x32, svc_nop_ok);          // SetThreadActivity: threads run until they exit
+    nxrt::svc_register(0x34, svc_wait_for_address);
+    nxrt::svc_register(0x35, svc_signal_to_address);
+    nxrt::svc_register(0x36, svc_nop_void);        // SynchronizePreemptionState
+    nxrt::svc_register(0x45, svc_create_event);
 }
 
 }  // namespace
 
-void svc_register_thread_group() {
-    svc_register(0x07, svc_exit_process);
-    svc_register(0x08, svc_create_thread);
-    svc_register(0x09, svc_start_thread);
-    svc_register(0x0A, svc_exit_thread);
-    svc_register(0x0B, svc_sleep_thread);
-    svc_register(0x0C, svc_get_thread_priority);
-    svc_register(0x0D, svc_set_thread_priority);
-    svc_register(0x0E, svc_get_thread_core_mask);
-    svc_register(0x0F, svc_set_thread_core_mask);
-    svc_register(0x10, svc_get_current_processor_number);
-    svc_register(0x11, svc_signal_event);
-    svc_register(0x12, svc_clear_event);
-    svc_register(0x16, svc_close_handle);
-    svc_register(0x17, svc_reset_signal);
-    svc_register(0x18, svc_wait_synchronization);
-    svc_register(0x19, svc_cancel_synchronization);
-    svc_register(0x1A, svc_arbitrate_lock);
-    svc_register(0x1B, svc_arbitrate_unlock);
-    svc_register(0x1C, svc_wait_pwk);
-    svc_register(0x1D, svc_signal_pwk);
-    svc_register(0x1E, svc_get_system_tick);
-    svc_register(0x26, svc_break);
-    svc_register(0x27, svc_output_debug_string);
-    svc_register(0x28, svc_return_from_exception);
-    svc_register(0x32, svc_nop_ok);          // SetThreadActivity: threads run until they exit
-    svc_register(0x34, svc_wait_for_address);
-    svc_register(0x35, svc_signal_to_address);
-    svc_register(0x36, svc_nop_void);        // SynchronizePreemptionState
-    svc_register(0x45, svc_create_event);
-}
+void svc_register_thread_group() { svc_register_thread_group_real(); }
 
 }  // namespace nxrt
 
