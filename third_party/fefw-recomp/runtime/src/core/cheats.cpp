@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nxrt/cheats.h"
 
-#include <windows.h>
+#include "../os/host_prims.h"
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -114,6 +119,7 @@ uint64_t width_mask(uint32_t w) {
     }
 }
 
+#ifdef _WIN32
 bool page_prot_allows_write(DWORD protect) {
     const DWORD base = protect & 0xFF;
     return base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
@@ -125,19 +131,62 @@ bool page_prot_allows_read(DWORD protect) {
     return base == PAGE_READONLY || base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
            base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
 }
+#endif
+
+#ifdef _WIN32
+using MbiResult = MEMORY_BASIC_INFORMATION;
+static bool query_range(uint64_t addr, MEMORY_BASIC_INFORMATION& mbi) {
+    return VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) == sizeof mbi;
+}
+static bool mbi_committed(const MEMORY_BASIC_INFORMATION& mbi) { return mbi.State == MEM_COMMIT; }
+static uint64_t mbi_end(const MEMORY_BASIC_INFORMATION& mbi) { return reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize; }
+#else
+// POSIX fallback for standalone tests: /proc/self/maps tells mapped ranges and their protections.
+struct MapsRange {
+    uint64_t start = 0, end = 0;
+    bool r = false, w = false;
+};
+
+bool maps_lookup(uint64_t addr, MapsRange& out) {
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[512];
+    bool found = false;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long a = 0, b = 0;
+        char perms[8] = {};
+        if (sscanf(line, "%llx-%llx %7s", &a, &b, perms) < 3) continue;
+        if (addr >= a && addr < b) {
+            out.start = a;
+            out.end = b;
+            out.r = perms[0] == 'r';
+            out.w = perms[1] == 'w';
+            found = true;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+#endif
 
 bool safe_read(uint64_t addr, uint32_t width, uint64_t& out) {
     out = 0;
     if (!valid_width(width) || addr < 0x10000) return false;
     if (addr > UINT64_MAX - width) return false;
     if (!nxrt::mem::is_mapped(addr, width)) {
+#ifdef _WIN32
         // VirtualQuery fallback for standalone tests using regular heap/stack/VirtualAlloc buffers outside nxrt::mem sections.
         MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) != sizeof mbi) return false;
-        const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) || !page_prot_allows_read(mbi.Protect) || addr + width > end) {
+        if (!query_range(addr, mbi)) return false;
+        if (!mbi_committed(mbi) || (mbi.Protect & PAGE_GUARD) || !page_prot_allows_read(mbi.Protect) || addr + width > mbi_end(mbi)) {
             return false;
         }
+#else
+        // /proc/self/maps fallback for standalone tests (plain heap/stack/mmap buffers outside nxrt::mem sections).
+        MapsRange mr;
+        if (!maps_lookup(addr, mr) || !mr.r || addr + width > mr.end) return false;
+#endif
     }
     uint64_t tmp = 0;
     std::memcpy(&tmp, reinterpret_cast<const void*>(addr), width);
@@ -147,18 +196,29 @@ bool safe_read(uint64_t addr, uint32_t width, uint64_t& out) {
 
 bool safe_write(uint64_t addr, uint32_t width, uint64_t val, bool& warned) {
     if (!valid_width(width) || addr < 0x10000 || addr > UINT64_MAX - width) return false;
-    // Commit lazy heap pages first if inside nxrt heap view, then verify VirtualQuery write protection.
+    // Commit lazy heap pages first if inside nxrt heap view, then verify the page mapping allows writing.
     (void)nxrt::mem::is_mapped(addr, width);
+#ifdef _WIN32
     MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof mbi) != sizeof mbi) {
+    if (!query_range(addr, mbi)) {
         if (!warned) { warned = true; NXLOG_W(kTag, "cheat write skipped unmapped address 0x%llx", static_cast<unsigned long long>(addr)); }
         return false;
     }
-    const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) || !page_prot_allows_write(mbi.Protect) || addr + width > end) {
+    if (!mbi_committed(mbi) || (mbi.Protect & PAGE_GUARD) || !page_prot_allows_write(mbi.Protect) || addr + width > mbi_end(mbi)) {
         if (!warned) { warned = true; NXLOG_W(kTag, "cheat write skipped read-only/oob address 0x%llx", static_cast<unsigned long long>(addr)); }
         return false;
     }
+#else
+    MapsRange mr;
+    if (!maps_lookup(addr, mr)) {
+        if (!warned) { warned = true; NXLOG_W(kTag, "cheat write skipped unmapped address 0x%llx", static_cast<unsigned long long>(addr)); }
+        return false;
+    }
+    if (!mr.w || addr + width > mr.end) {
+        if (!warned) { warned = true; NXLOG_W(kTag, "cheat write skipped read-only/oob address 0x%llx", static_cast<unsigned long long>(addr)); }
+        return false;
+    }
+#endif
     std::memcpy(reinterpret_cast<void*>(addr), &val, width);
     return true;
 }

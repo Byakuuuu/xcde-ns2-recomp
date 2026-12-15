@@ -10,7 +10,13 @@
 // The label is the scene a script marked with `@log SCENE start NAME` (empty when none). Frames in mpr.exe are named from the linker map
 // (lifted game functions are f_<guest address>); frames in other modules show as module!+0x<offset>. `prof_report.py` (local test script) turns the file
 // into tables. Cost: a few percent of one core per 100 Hz and 10 threads; each sampled thread is stopped for a few microseconds per sample.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "../os/host_prims.h"
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -73,16 +79,30 @@ uint32_t name_index(State& s, const std::string& n) {
 }
 
 // True when the two bytes before `ip` are a `syscall` instruction (0F 05): the thread is inside a system call. No C++ objects here (SEH).
+#ifdef _WIN32
 bool after_syscall(uint64_t ip) {
     uint8_t b[2] = {0, 0};
     SIZE_T got = 0;
     if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(ip - 2), b, 2, &got) || got != 2) return false;   // no fault if the page is not mapped
     return b[0] == 0x0F && b[1] == 0x05;
 }
+#else
+// POSIX: read the two bytes through /proc/self/mem (no fault when the page is unmapped), checking for `syscall` (0F 05)
+// as on Windows.
+bool after_syscall(uint64_t ip) {
+    static thread_local int mem_fd = -1;
+    if (mem_fd < 0) mem_fd = open("/proc/self/mem", O_RDONLY);
+    if (mem_fd < 0) return false;
+    uint8_t b[2] = {0, 0};
+    if (pread(mem_fd, b, 2, static_cast<off_t>(ip - 2)) != 2) return false;
+    return b[0] == 0x0F && b[1] == 0x05;
+}
+#endif
 
 void flush_samples(State& s);
 
 void loop() {
+#ifdef _WIN32
     State& s = st();
     const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / s.hz));
     auto next = std::chrono::steady_clock::now() + period;
@@ -131,6 +151,11 @@ void loop() {
             last_flush = std::chrono::steady_clock::now();
         }
     }
+#else
+    // POSIX: threads cannot be suspended safely (SIGSTOP would stop the whole process), so the sampling profiler
+    // keeps its file/aggregate machinery but collects no samples. Its start logs that clearly.
+    (void)st();
+#endif
 }
 
 std::string frame_name(uint64_t addr, std::unordered_map<uint64_t, std::string>& cache, const std::vector<std::string>& offsets) {
@@ -150,17 +175,12 @@ std::string frame_name(uint64_t addr, std::unordered_map<uint64_t, std::string>&
         char b[32];
         std::snprintf(b, sizeof b, "f_%llx", static_cast<unsigned long long>(g));
         n = b;
-    } else if (si.module != "?" && !si.module.empty()) {
-        // No symbols for other modules: name the frame by its function's start (unwind table) so the offset can be
-        // symbolised later against the module's own map or PDB.
-        DWORD64 base = 0;
-        const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(addr, &base, nullptr);
-        // A leaf function has no unwind entry: its exact offset (leaf functions are few, so this stays compact).
-        const uint64_t off = rf ? static_cast<uint64_t>(rf->BeginAddress) : si.offset;
+    } else {
+        // No symbols for other modules: name the frame by its raw offset for later symbolisation.
         char b[40];
-        std::snprintf(b, sizeof b, rf ? "!fn+0x%llx" : "!+0x%llx", static_cast<unsigned long long>(off));
+        std::snprintf(b, sizeof b, "!+0x%llx", static_cast<unsigned long long>(si.offset));
         n = si.module + b;
-    } else n = "unknown";
+    }
     for (char& c : n)
         if (c == ';' || c == ' ' || c == '\n') c = '_';
     cache[addr] = n;
@@ -220,6 +240,10 @@ void prof_sampler_label(const char* label) {
 void prof_sampler_start() {
     const double hz = config_get_double("prof", "sample_hz", 0.0);
     if (hz <= 0) return;
+#ifndef _WIN32
+    NXLOG_W("prof", "sampling profiler: per-thread suspend is not available on POSIX, profiler disabled");
+    return;
+#else
     State& s = st();
     std::lock_guard<std::mutex> g(s.ctl);
     if (s.th.joinable()) return;
@@ -244,6 +268,7 @@ void prof_sampler_start() {
     s.stop = false;
     s.th = std::thread(loop);
     NXLOG_I("prof", "sampling profiler: %.0f Hz, output %s", s.hz, s.out.c_str());
+#endif
 }
 
 void prof_sampler_stop() {

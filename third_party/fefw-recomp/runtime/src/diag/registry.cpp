@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Thread registry and recent-file ring (declared in nxrt/diag.h).
-#include <windows.h>
+#include "../os/host_prims.h"
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 #include <mutex>
 #include <string>
@@ -24,12 +27,16 @@ size_t g_files_next = 0, g_files_count = 0;
 }  // namespace
 
 size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid) {
+#ifdef _WIN32
     HANDLE real = nullptr;
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &real,
                     THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
+#else
+    void* real = reinterpret_cast<void*>(pthread_self());   // a pthread_t is enough for reads (name lookup); no suspend on POSIX
+#endif
     ThreadRecord r;
     r.name = name ? name : "";
-    r.host_tid = GetCurrentThreadId();
+    r.host_tid = static_cast<uint32_t>(os::host_tid());
     r.host_handle = real;
     r.ctx = ctx;
     r.guest_tid = guest_tid;
@@ -49,9 +56,11 @@ size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid) {
 
 void diag_unregister_thread() {
     std::lock_guard<std::mutex> lk(g_lock);
-    if (t_index < g_threads.size() && g_threads[t_index].host_tid == GetCurrentThreadId()) {
+    if (t_index < g_threads.size() && g_threads[t_index].host_tid == static_cast<uint32_t>(os::host_tid())) {
+#ifdef _WIN32
         if (g_threads[t_index].host_handle) CloseHandle(g_threads[t_index].host_handle);
-        g_threads[t_index] = ThreadRecord{};
+#endif
+        g_threads[t_index] = ThreadRecord{};   // POSIX: pthread_t needs no close
     }
     t_index = ~size_t(0);
     t_ctx = nullptr;
@@ -84,12 +93,14 @@ std::vector<ThreadRecord> diag_threads_dup() {
     for (auto& t : g_threads) {
         if (!t.host_tid) continue;
         ThreadRecord r = t;
-        r.host_handle = nullptr;
+        r.host_handle = nullptr;   // POSIX: pthread_t handles are only good on their own thread; nothing to duplicate
+#ifdef _WIN32
         if (t.host_handle) {
             HANDLE d = nullptr;
             if (!DuplicateHandle(GetCurrentProcess(), static_cast<HANDLE>(t.host_handle), GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS)) d = nullptr;
             r.host_handle = d;
         }
+#endif
         out.push_back(std::move(r));
     }
     return out;
@@ -97,13 +108,17 @@ std::vector<ThreadRecord> diag_threads_dup() {
 
 void diag_threads_release(std::vector<ThreadRecord>& recs) {
     for (ThreadRecord& r : recs)
+#ifdef _WIN32
         if (r.host_handle) CloseHandle(static_cast<HANDLE>(r.host_handle));
+#else
+        { (void)r; }   // POSIX: nothing owned
+#endif
     recs.clear();
 }
 
 void diag_note_file(const char* what, const char* path) {
     char buf[600];
-    snprintf(buf, sizeof buf, "[%lu] %s %s", GetCurrentThreadId(), what ? what : "?", path ? path : "(null)");
+    snprintf(buf, sizeof buf, "[%lu] %s %s", (unsigned long)os::host_tid(), what ? what : "?", path ? path : "(null)");
     std::lock_guard<std::mutex> lk(g_files_lock);
     g_files[g_files_next] = buf;
     g_files_next = (g_files_next + 1) % kRing;

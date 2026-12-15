@@ -3,11 +3,12 @@
 // context switch (nn::os::detail::DispatchFiberContext) saves and restores the guest stack and registers inside guest
 // code, which a statically recompiled function cannot do (the restored x30 would return into lifted C++ frames).
 //
-// So the four fiber entry points are replaced by host implementations on Windows fibers (ConvertThreadToFiber /
-// CreateFiber / SwitchToFiber). Each guest FiberType* owns one host fiber with its own stack and a saved Ctx; a switch
-// copies the guest context out of the current fiber and back in when that fiber is resumed. The guest's own stack
-// buffer is used as the SP of the fiber function (the game passes it to InitializeFiber), so guest pushes and calls
-// behave as they would on the console.
+// So the four fiber entry points are replaced by host implementations. On Windows they use Win32 fibers
+// (ConvertThreadToFiber / CreateFiber / SwitchToFiber); on POSIX the same shape is built on ucontext
+// (makecontext/swapcontext), which provides the same cooperative stack switching. Each guest FiberType* owns one host
+// fiber with its own stack and a saved Ctx; a switch copies the guest context out of the current fiber and back in when
+// that fiber is resumed. The guest's own stack buffer is used as the SP of the fiber function (the game passes it to
+// InitializeFiber), so guest pushes and calls behave as they would on the console.
 #include "nxrt/abi.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
@@ -15,7 +16,10 @@
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
 
-#include <windows.h>
+#include "../os/host_prims.h"
+#ifndef _WIN32
+#include <ucontext.h>
+#endif
 
 #include <atomic>
 #include <cstdlib>
@@ -28,7 +32,13 @@ namespace {
 using FiberStart = void* (*)(void*);
 
 struct HostFiber {
+#ifdef _WIN32
     void* win = nullptr;      // the Windows fiber
+#else
+    ucontext_t uc{};          // the ucontext fiber (storage in uctx_alloc keeps it alive)
+    std::vector<uint8_t> uctx_alloc;   // makecontext stack backing (owned here, not the guest's buffer, which may shrink scope)
+    bool uc_valid = false;
+#endif
     uint64_t guest = 0;       // the guest FiberType* this fiber answers to
     uint64_t fn = 0;          // guest entry (InitializeFiber's function pointer)
     uint64_t arg = 0;
@@ -43,18 +53,64 @@ std::mutex g_lock;
 std::unordered_map<uint64_t, HostFiber*> g_by_guest;   // guest FiberType* -> host fiber
 thread_local HostFiber* t_current = nullptr;           // the fiber running on this host thread
 thread_local HostFiber* t_root = nullptr;              // the thread's original fiber (SwitchToFiber(nullptr) target)
+thread_local HostFiber* t_prev = nullptr;              // POSIX: the fiber that swapped out when the current one was entered
+thread_local ucontext_t t_return_ctx{};                // POSIX: where a finished fiber goes back to (its thread's trampoline)
+thread_local bool t_return_valid = false;
 
+#ifdef _WIN32
 VOID CALLBACK fiber_entry(void* param);
 
 HostFiber* create_host_fiber(HostFiber* self) {
     self->win = ::CreateFiber(0, fiber_entry, self);
     return self;
 }
+#else
+void fiber_entry_posix(void);
+
+HostFiber* create_host_fiber(HostFiber* self) {
+    // ucontext: 64 KiB of its own stack for the trampoline (dispatch_call runs guest code on the guest stack passed
+    // in ctx.x[31], so the host stack here only carries the C++ frames of the fiber entry itself).
+    self->uctx_alloc.assign(64 * 1024, 0);
+    getcontext(&self->uc);
+    self->uc.uc_stack.ss_sp = self->uctx_alloc.data();
+    self->uc.uc_stack.ss_size = self->uctx_alloc.size();
+    self->uc.uc_link = nullptr;
+    makecontext(&self->uc, reinterpret_cast<void (*)()>(fiber_entry_posix), 0);
+    self->uc_valid = true;
+    return self;
+}
+
+// The current fiber's ucontext, or the thread's own context when no fiber is active yet.
+static ucontext_t& current_uc(HostFiber* f) { return f->uc; }
+
+// The calling thread converts itself: capture its own context as the root fiber.
+HostFiber* convert_current_thread(Ctx* c) {
+    auto* f = new HostFiber();
+    f->uc_valid = false;   // the thread's real stack is the "fiber": swapcontext from a real context back into another
+    f->started = true;
+    f->ctx = *c;
+    const uint64_t box = mem::alloc_kernel(0x100, 16);
+    if (box) {
+        *reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(box)) = box;   // self pointer, harmless
+        f->guest = box;
+    } else {
+        f->guest = 0xF1BE000000000000ull | static_cast<uint64_t>(os::host_tid() & 0xffff);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        g_by_guest[f->guest] = f;
+    }
+    t_current = f;
+    if (!t_root) t_root = f;
+    return f;
+}
+#endif
 
 // The thread's current fiber. The first fiber operation of a guest thread converts the host thread into a fiber and
 // gives it a guest FiberType* of its own (the game gets it from GetCurrentFiber and switches back to it).
 HostFiber* current_or_convert(Ctx* c) {
     if (t_current) return t_current;
+#ifdef _WIN32
     auto* f = new HostFiber();
     f->win = ::ConvertThreadToFiber(nullptr);
     if (!f->win) f->win = ::GetCurrentFiber();
@@ -75,10 +131,23 @@ HostFiber* current_or_convert(Ctx* c) {
     t_current = f;
     if (!t_root) t_root = f;
     return f;
+#else
+    return convert_current_thread(c);
+#endif
 }
 
+#ifdef _WIN32
 VOID CALLBACK fiber_entry(void* param) {
+#else
+// ucontext entry: called on the fiber's own stack. t_prev names the fiber that swapped here.
+void fiber_entry_posix() {
+    HostFiber* f = t_prev;
+    t_prev = nullptr;
+    if (!f) return;   // cannot happen: makecontext always goes through a swap that sets t_prev
+#endif
+#ifdef _WIN32
     auto* f = static_cast<HostFiber*>(param);
+#endif
     t_current = f;
     Ctx* c = kernel::current_ctx();
     *c = f->ctx;
@@ -102,6 +171,7 @@ VOID CALLBACK fiber_entry(void* param) {
             auto it = g_by_guest.find(next);
             if (it != g_by_guest.end()) tgt = it->second;
         }
+#ifdef _WIN32
         if (tgt && tgt->win) {
             tgt->caller = back;
             ::SwitchToFiber(tgt->win);
@@ -109,6 +179,28 @@ VOID CALLBACK fiber_entry(void* param) {
     }
     if (back && back->win) ::SwitchToFiber(back->win);
     for (;;) ::SwitchToFiber(::GetCurrentFiber());   // nothing left to run here
+#else
+        if (tgt && tgt->uc_valid) {
+            tgt->caller = back;
+            t_prev = tgt;
+            swapcontext(&f->uc, &tgt->uc);
+            t_current = f;   // came back here somehow; keep the bookkeeping consistent
+        }
+    }
+    if (back && back->uc_valid) {
+        back->caller = nullptr;
+        t_prev = back;
+        swapcontext(&f->uc, &back->uc);
+    }
+    for (;;) {   // nothing left to run here: bounce back to the last fiber that switched away from us
+        if (f->caller && f->caller->uc_valid) {
+            t_prev = f->caller;
+            swapcontext(&f->uc, &f->caller->uc);
+        } else {
+            return;   // truly nothing: unwind the trampoline stack (uctx_alloc frees with the object)
+        }
+    }
+#endif
 }
 
 // nn::os::InitializeFiber(FiberType* fiber, FiberType* (*fn)(void*), void* arg, void* stack, size_t size, int prio)
@@ -143,7 +235,13 @@ void hle_finalize_fiber(Ctx* c) {
             g_by_guest.erase(it);
         }
     }
-    if (f && f->win && !f->started && f != t_current) ::DeleteFiber(f->win);
+    if (f && f != t_current) {
+#ifdef _WIN32
+        if (f->win && !f->started) ::DeleteFiber(f->win);
+#endif
+        // POSIX: the ucontext and its stack live in the HostFiber; deleting it here is enough.
+        delete f;
+    }
     c->x[0] = 0;
 }
 
@@ -170,9 +268,19 @@ void hle_switch_to_fiber(Ctx* c) {
     // t_current must follow the switch: GetCurrentFiber reads it, and the game skips a switch whose target is the fiber it
     // thinks it is on. Leaving it on the fiber we switched to made every later switch a no-op (the build microthread
     // never ran again, so the launcher never built its applet).
+#ifdef _WIN32
     t_current = tgt;
     ::SwitchToFiber(tgt->win);
     t_current = cur;                 // resumed here: this fiber is current again
+#else
+    if (!tgt->uc_valid) { c->x[0] = 0; return; }   // the root "fiber" (the thread itself) is never a swap target
+    t_current = tgt;
+    t_prev = tgt;                    // fiber_entry_posix reads this as its "self"
+    ucontext_t from{};
+    getcontext(&from);               // from is filled by swapcontext itself
+    swapcontext(&cur->uc, &tgt->uc); // cur->uc now holds this thread's state, resumed when someone swaps back
+    t_current = cur;                 // resumed here: this fiber is current again
+#endif
     *c = cur->ctx;
     c->x[0] = 0;
 }

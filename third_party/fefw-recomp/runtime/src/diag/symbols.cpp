@@ -4,8 +4,15 @@
 // to the nearest preceding symbol. Only the main exe has a table; other modules are reported by name and offset.
 #include "nxrt/symbols.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
+#else
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -19,7 +26,9 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
 #pragma comment(lib, "dbghelp.lib")
+#endif
 
 namespace nxrt {
 namespace {
@@ -134,6 +143,7 @@ bool parse_seg_off(std::string_view s, unsigned& seg) {
 }
 
 std::string undecorate(const std::string& raw) {
+#ifdef _WIN32
     if (raw.size() < 2 || raw[0] != '?') return raw;
     constexpr DWORD kFlags = UNDNAME_NO_ACCESS_SPECIFIERS | UNDNAME_NO_MEMBER_TYPE | UNDNAME_NO_ALLOCATION_LANGUAGE;
     char buf[4096];
@@ -142,6 +152,9 @@ std::string undecorate(const std::string& raw) {
     if (n == 0) return raw;
     buf[sizeof buf - 1] = '\0';
     return buf;
+#else
+    return raw;   // POSIX maps (lld) already carry demangled names
+#endif
 }
 
 struct RawSymbol {
@@ -259,10 +272,17 @@ void apply_guest_names(Table& t) {
 
 // <exe path with .map instead of the extension>
 std::string default_map_path() {
+#ifdef _WIN32
     char buf[1024];
     DWORD n = GetModuleFileNameA(nullptr, buf, sizeof buf);
     if (n == 0 || n >= sizeof buf) return {};
     std::string p(buf, n);
+#else
+    char buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0) return {};
+    std::string p(buf, static_cast<size_t>(n));
+#endif
     size_t slash = p.find_last_of("\\/");
     size_t dot = p.find_last_of('.');
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) p.erase(dot);
@@ -293,6 +313,7 @@ bool read_file(const std::string& path, std::string& text) {
 // folder, where pkp.map sits, when the exe was copied somewhere else (the play folder) without its map. Empty when there is none
 // (the package flavour links with /PDBALTPATH:pkp.pdb: a bare name, which the caller resolves against the exe folder anyway).
 std::string map_path_from_debug_directory() {
+#ifdef _WIN32
     const auto* base = reinterpret_cast<const unsigned char*>(GetModuleHandleA(nullptr));
     if (!base) return {};
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
@@ -314,6 +335,9 @@ std::string map_path_from_debug_directory() {
         return pdb.substr(0, dot) + ".map";
     }
     return {};
+#else
+    return {};   // POSIX: no PE debug directory; the map is expected next to the ELF
+#endif
 }
 
 // "Timestamp is XXXXXXXX" of a map against the exe's header: the map belongs to this build.
@@ -328,10 +352,15 @@ bool map_matches_exe(const std::string& text) {
         ++i;
         ++digits;
     }
+#ifdef _WIN32
     const auto* base = reinterpret_cast<const unsigned char*>(GetModuleHandleA(nullptr));
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
     return digits == 8 && v == nt->FileHeader.TimeDateStamp;
+#else
+    (void)text;
+    return true;   // POSIX: no PE timestamp; accept the map (it is named after the exe)
+#endif
 }
 
 }  // namespace
@@ -437,6 +466,7 @@ std::string symbols_describe_guest(uint64_t guest_addr) {
 
 SymbolInfo symbols_lookup(uint64_t host_addr) {
     SymbolInfo info;
+#ifdef _WIN32
     HMODULE mod = nullptr;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCSTR>(static_cast<uintptr_t>(host_addr)), &mod) ||
@@ -456,6 +486,30 @@ SymbolInfo symbols_lookup(uint64_t host_addr) {
     uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mod));
     info.offset = host_addr - base;
     if (mod != GetModuleHandleA(nullptr)) return info;  // the map describes the main exe only
+#else
+    // POSIX: dladdr1 gives the handle and the nearest symbol of the loaded object in one call.
+    Dl_info di{};
+    struct link_map* lm = nullptr;
+    if (!dladdr1(reinterpret_cast<const void*>(static_cast<uintptr_t>(host_addr)), &di, reinterpret_cast<void**>(&lm), RTLD_DL_LINKMAP) || !di.dli_fname) {
+        info.module = "?";
+        info.offset = host_addr;
+        return info;
+    }
+    const char* slash = strrchr(di.dli_fname, '/');
+    info.module = slash ? slash + 1 : di.dli_fname;
+    if (info.module.empty()) info.module = "?";
+    info.offset = host_addr - reinterpret_cast<uint64_t>(lm ? lm->l_addr : reinterpret_cast<uintptr_t>(di.dli_fbase));
+    // The map describes the main exe only (link_map with l_name null / the empty name is the main program).
+    if (lm && lm->l_name && *lm->l_name) return info;
+    // Nearest preceding dynamic symbol of the main ELF, from its symtab read through dl_iterate_phdr is heavy; dladdr
+    // already resolved the nearest exported symbol when one exists.
+    if (di.dli_saddr && host_addr >= reinterpret_cast<uintptr_t>(di.dli_saddr) && di.dli_sname) {
+        info.symbol = di.dli_sname;
+        info.sym_offset = host_addr - reinterpret_cast<uint64_t>(di.dli_saddr);
+        info.from_map = true;
+    }
+    return info;
+#endif
 
     auto table = current_table();
     const auto& es = table->entries;

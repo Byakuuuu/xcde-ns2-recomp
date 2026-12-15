@@ -8,8 +8,12 @@
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -62,10 +66,26 @@ void raise_peak(uint64_t f) {
 // The memory-limit report: same file as the crash report. The core of it (reason, footprint, frame times) is written first; the gauges follow
 // once read, on a helper thread because a gauge callback takes the lock of the thing it counts and that lock may be held by a stuck thread.
 void write_limit_report(uint64_t footprint, uint64_t limit) {
+#ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof pmc;
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc);
     const uint64_t priv = static_cast<uint64_t>(pmc.PrivateUsage);
+    const uint64_t ws = pmc.WorkingSetSize, peak = pmc.PeakWorkingSetSize;
+#else
+    // POSIX: VSZ (the analogue of private commit) and peak RSS from /proc/self/status.
+    uint64_t priv = 0, ws = 0, peak = 0;
+    if (FILE* sf = fopen("/proc/self/status", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (fgets(line, sizeof line, sf)) {
+            if (sscanf(line, "VmSize: %llu kB", &kb) == 1) priv = kb * 1024;
+            else if (sscanf(line, "VmRSS: %llu kB", &kb) == 1) ws = kb * 1024;
+            else if (sscanf(line, "VmHWM: %llu kB", &kb) == 1) peak = kb * 1024;
+        }
+        fclose(sf);
+    }
+#endif
     char b[512];
     std::string text;
     std::snprintf(b, sizeof b, "MEMORY LIMIT EXCEEDED (reason: memory limit)\n  footprint %.2f GB is over the %.1f GB limit ([memory] limit_gb)\n",
@@ -73,7 +93,7 @@ void write_limit_report(uint64_t footprint, uint64_t limit) {
     text += b;
     std::snprintf(b, sizeof b, "  private commit %.2f GB (the footprint is that minus %.2f GB of video memory), working set %.2f GB, peak working set %.2f GB, peak footprint %.2f GB\n",
                   static_cast<double>(priv) / kBytesPerGb, static_cast<double>(priv > footprint ? priv - footprint : 0) / kBytesPerGb,
-                  static_cast<double>(pmc.WorkingSetSize) / kBytesPerGb, static_cast<double>(pmc.PeakWorkingSetSize) / kBytesPerGb,
+                  static_cast<double>(ws) / kBytesPerGb, static_cast<double>(peak) / kBytesPerGb,
                   static_cast<double>(g_peak.load()) / kBytesPerGb);
     text += b;
     std::snprintf(b, sizeof b, "  presented frames: %llu\n", static_cast<unsigned long long>(diag_frame_count()));
@@ -166,7 +186,11 @@ void guard_loop(Settings s) {
                 NXLOG_E("memory", "%.2f GB is over the %.1f GB limit ([memory] limit_gb): stopping", gb, limit_gb);
                 write_limit_report(f, s.limit);
                 std::fflush(nullptr);
+#ifdef _WIN32
                 TerminateProcess(GetCurrentProcess(), 3);
+#else
+                std::_Exit(3);
+#endif
             }
         }
 
@@ -177,11 +201,24 @@ void guard_loop(Settings s) {
 }  // namespace
 
 uint64_t memguard_footprint() {
+#ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof pmc;
     if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
         return 0;
     return static_cast<uint64_t>(pmc.PrivateUsage);
+#else
+    // POSIX: VmSize from /proc/self/status (the closest analogue of private commit).
+    uint64_t priv = 0;
+    if (FILE* sf = fopen("/proc/self/status", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (fgets(line, sizeof line, sf))
+            if (sscanf(line, "VmSize: %llu kB", &kb) == 1) { priv = kb * 1024; break; }
+        fclose(sf);
+    }
+    return priv;
+#endif
 }
 
 void memguard_set_discount(uint64_t (*gpu_bytes)()) { g_discount.store(gpu_bytes); }

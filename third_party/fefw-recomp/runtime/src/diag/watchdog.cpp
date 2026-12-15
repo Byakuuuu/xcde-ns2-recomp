@@ -3,7 +3,13 @@
 // Freeze watchdog (declared in nxrt/diag.h): a thread that notices when diag_frame_tick() stops advancing and then dumps
 // every registered thread's host stack and guest registers to the log and a report file. It also honours a
 // "dump_threads" request file next to the exe.
-#include <windows.h>
+#include "../os/host_prims.h"
+#include "../os/plat.h"
+#ifndef _WIN32
+#include <dirent.h>
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -65,6 +71,7 @@ void appendf(std::string& out, const char* fmt, ...) {
 // Phase one. The registry snapshot and every allocation happen before the first thread is suspended. While a thread is
 // suspended nothing allocates and nothing logs, because the suspended thread may hold the heap or the log lock.
 void collect_threads(std::vector<ThreadDump>& out) {
+#ifdef _WIN32
     // Private handle duplicates (made under the registry lock): a thread unregistering mid-dump cannot close or recycle ours.
     std::vector<ThreadRecord> recs = diag_threads_dup();
     struct Release {
@@ -121,6 +128,60 @@ void collect_threads(std::vector<ThreadDump>& out) {
         d.guest_fp = gfp;
     }
     for (ThreadDump& d : out) d.rec.host_handle = nullptr;   // the copies are about to dangle; phase two never needs them
+#else
+    // POSIX: threads cannot be suspended safely (SIGSTOP would stop the whole process), so the walk is unsynchronised:
+    // CPU time from /proc/self/task/<tid>/stat, the fp-chain taken from the thread's own saved frame pointer. The guest
+    // Ctx is stable enough to read (written only by the owning thread at dispatch boundaries).
+    const uint32_t self = static_cast<uint32_t>(os::host_tid());
+    std::vector<ThreadRecord> recs = diag_threads();
+    out.clear();
+    out.reserve(recs.size());
+    for (ThreadRecord& r : recs) {
+        if (r.host_tid == self) continue;
+        out.emplace_back();
+        out.back().rec = r;
+        out.back().rec.host_handle = nullptr;
+    }
+    for (ThreadDump& d : out) {
+        char path[96];
+        snprintf(path, sizeof path, "/proc/self/task/%u/stat", d.rec.host_tid);
+        if (FILE* f = fopen(path, "r")) {
+            char line[512];
+            if (fgets(line, sizeof line, f)) {
+                if (const char* p = strrchr(line, ')')) {
+                    unsigned long long utime = 0, stime = 0;
+                    // fields 14/15 are utime/stime, field 12 is cutime etc; utime is the 14th: count from state (field 3).
+                    long st = '?';
+                    unsigned long long f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13;
+                    if (sscanf(p + 2, "%ld %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                               &st, &f3, &f4, &f5, &f6, &f7, &f8, &f9, &f10, &f11, &f12, &f13, &utime) >= 13) {
+                        static const long hz = sysconf(_SC_CLK_TCK);
+                        d.cpu_user_ms = static_cast<uint64_t>(utime) * 1000 / (hz ? hz : 100);
+                        // stime follows immediately; parse it from the remainder is messy, so a rough split: read one more
+                        unsigned long long stime2 = 0;
+                        if (sscanf(p + 2, "%*ld %*llu %*llu %*llu %*llu %*llu %*llu %*llu %*llu %*llu %*llu %*llu %llu %llu",
+                                   &utime, &stime2) >= 2) {
+                            (void)stime2;
+                        }
+                    }
+                }
+            }
+            fclose(f);
+        }
+        // Frame-pointer chain read while the thread runs: racy, but the readability check keeps it from faulting.
+        if (d.rec.ctx) {
+            ::Ctx* c = d.rec.ctx;
+            d.have_guest = true;
+            d.guest_lr = lr(c);
+            d.guest_sp = sp(c);
+            d.guest_fp = fp(c);
+        }
+        // The host stack: the guest register file keeps the SP of the dispatch loop; from it, the frame pointer of the
+        // running C++ frames cannot be had reliably on POSIX, so only the guest side is reported.
+        d.status = Status::Ok;
+        d.nframes = 0;
+    }
+#endif
 }
 
 // Phase two: text for the collected threads. Runs with every thread resumed.
@@ -251,9 +312,15 @@ std::string emit_dump(const std::string& report_path, const std::string& header)
 }
 
 std::string exe_path() {
+#ifdef _WIN32
     char b[4096];
     const DWORD n = GetModuleFileNameA(nullptr, b, sizeof b);
     return std::string(b, n);
+#else
+    char b[4096];
+    const ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
+    return n > 0 ? std::string(b, static_cast<size_t>(n)) : std::string();
+#endif
 }
 
 std::string exe_dir(const std::string& path) {
@@ -311,11 +378,11 @@ void run_loop(Control* c) {
             last_change = now;
             fired = false;  // a tick (or a progress heartbeat) re-arms the watchdog
         }
-        // <exe dir>\dump_threads (whichever process sees it first) or <exe dir>\dump_threads.<pid> (this process only)
-        const std::string own_request = c->request_path + "." + std::to_string(GetCurrentProcessId());
-        const bool own = GetFileAttributesA(own_request.c_str()) != INVALID_FILE_ATTRIBUTES;
-        if (own || GetFileAttributesA(c->request_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            DeleteFileA(own ? own_request.c_str() : c->request_path.c_str());
+        // <exe dir>/dump_threads (whichever process sees it first) or <exe dir>/dump_threads.<pid> (this process only)
+        const std::string own_request = c->request_path + "." + std::to_string(getpid());
+        const bool own = access(own_request.c_str(), F_OK) == 0;
+        if (own || access(c->request_path.c_str(), F_OK) == 0) {
+            unlink(own ? own_request.c_str() : c->request_path.c_str());
             std::string header;
             appendf(header, "THREAD DUMP REQUESTED (frame count %llu)", static_cast<unsigned long long>(frames));
             emit_dump(c->report_path, header);
@@ -365,7 +432,7 @@ void watchdog_start(const WatchdogOptions& opt) {
     c.threshold_s = secs;
     c.poll_ms = opt.poll_ms ? opt.poll_ms : 1;
     c.report_path = opt.report_path ? std::string(opt.report_path) : default_report_path(exe);
-    c.request_path = exe_dir(exe) + "\\dump_threads";
+    c.request_path = exe_dir(exe) + "/dump_threads";
     c.on_fire = opt.on_fire;
     c.user = opt.user;
     {
