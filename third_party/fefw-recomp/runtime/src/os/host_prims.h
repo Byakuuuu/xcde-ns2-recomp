@@ -32,6 +32,10 @@ inline void host_sleep_ms(uint32_t ms) { Sleep(ms); }
 // Microsecond sleep, best effort (smallest step above ~1 ms on Windows; clock_nanosleep on POSIX).
 inline void host_sleep_us(uint64_t us) { Sleep(static_cast<DWORD>(us < 1000 ? 1 : (us + 999) / 1000)); }
 
+// Milliseconds since boot (GetTickCount64 / CLOCK_MONOTONIC), for coarse timers and rate limits. Defined out of line
+// below (needs plat.h, included after this header by the users that want it).
+uint64_t host_tick_ms();
+
 // Guest process asked to exit: leave through the normal exit path (flushes logs, runs destructors).
 [[noreturn]] inline void host_exit(int code) { ExitProcess(code); }
 // Guest broke: raise through the crash handler so it prints the guest context, then terminate.
@@ -56,6 +60,12 @@ inline void host_sleep_us(uint64_t us) { Sleep(static_cast<DWORD>(us < 1000 ? 1 
 #include <functional>
 
 namespace nxrt::os {
+
+inline uint64_t host_tick_ms() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ull + static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
+}
 
 // pthread_rwlock_t covers SRWLOCK's shared/exclusive model; recursion is not supported by either.
 // Each lock carries a companion mutex so the condition-variable wait helpers can block on it the way

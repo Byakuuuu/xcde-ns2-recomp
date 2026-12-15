@@ -22,8 +22,6 @@
 // Reference: the oracle's recomp/oracle/e2e/rt/eh_rt.cpp (S1, GPL-3.0-or-later) for the table walk and landing protocol; this file adds
 // two-phase search, typeinfo matching with class hierarchies (typeinfo.cpp), the libc++abi exception header protocol, per-thread
 // state, rethrow, nested exceptions and uncaught-exception reporting.
-#include <windows.h>
-
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -555,7 +553,8 @@ void terminate_process(::Ctx* c, const char* why) {
         h(c, why);
         return;
     }
-    TerminateProcess(GetCurrentProcess(), kTerminateExitCode);
+    std::fflush(nullptr);
+    std::_Exit(kTerminateExitCode);
 }
 
 Stats stats() {

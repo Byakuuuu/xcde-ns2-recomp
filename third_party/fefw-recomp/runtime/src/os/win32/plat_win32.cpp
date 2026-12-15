@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Windows backend of os/plat.h: thin forwarders onto the Win32 calls the runtime already used inline, so the
 // refactor is mechanical and behaviour is unchanged. Compiled only when NXRT_PLAT_WIN32.
-#include "plat.h"
+#include "../plat.h"
 
 #ifndef NXRT_PLAT_WIN32
 #error "this file is the Windows backend"

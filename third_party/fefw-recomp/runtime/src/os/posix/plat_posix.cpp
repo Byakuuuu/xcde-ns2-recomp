@@ -13,7 +13,7 @@
 //    (userfaultfd would catch faults synchronously but needs the feature enabled; soft-dirty is enough for the
 //    texture-invalidation polling pattern, which only asks "what changed since I looked".)
 
-#include "plat.h"
+#include "../plat.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
