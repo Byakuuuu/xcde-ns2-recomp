@@ -6,11 +6,13 @@
 //   3. A new DXGI factory (CreateDXGIFactory1) finds the output whose DXGI_OUTPUT_DESC1::Monitor is the HMONITOR and reads its
 //      luminance values and colour space through IDXGIOutput6::GetDesc1.
 // hdr_enabled needs both the CCD advanced-colour flags and the HDR10 colour space: DXGI cannot tell HDR from auto-colour SDR by itself,
-// and the CCD flags alone also cover the SDR wide-colour case.
+// and the CCD flags alone also cover the SDR wide-colour case. The whole file is Windows-only; on POSIX the query answers invalid.
+#if defined(_WIN32)
 #include <windows.h>
 #include <wingdi.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#endif
 
 #include <cstdio>
 #include <cwchar>
@@ -18,10 +20,13 @@
 
 #include "extras/win_display.h"
 
+#if defined(_WIN32)
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "user32.lib")
+#endif
 
 namespace nxrt::extras {
+#if defined(_WIN32)
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -188,17 +193,17 @@ bool run(void* hwnd, DisplayHdrInfo* out) {
 
 }  // namespace
 
+#else  // !_WIN32
+
 bool query_display_hdr(void* hwnd, DisplayHdrInfo* out) {
-    if (!out) return false;
-    *out = DisplayHdrInfo{};
-    try {
-        run(hwnd, out);
-    } catch (...) {
-        out->valid = false;
-        out->hdr_enabled = false;
-        put(out->how, "unexpected exception");
+    (void)hwnd;
+    if (out) {
+        *out = DisplayHdrInfo{};
+        std::snprintf(out->how, sizeof out->how, "POSIX: no Windows HDR query");
     }
-    return out->valid;
+    return false;
 }
+
+#endif  // _WIN32
 
 }  // namespace nxrt::extras

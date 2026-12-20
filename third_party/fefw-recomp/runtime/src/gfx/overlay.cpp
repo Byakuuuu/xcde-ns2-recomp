@@ -5,9 +5,18 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
+#else
+#include <fstream>
+#include <unistd.h>
+#endif
+#if defined(_WIN32)
 #include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
 
 #include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_keyboard.h>
@@ -289,22 +298,39 @@ struct Overlay::Impl {
         int gpu_temp_c = -1;
         int gpu_power_w = -1;
         int gpu_clock_mhz = -1;
-        // Dynamic vendor telemetry handles (loaded lazily on first detailed HUD sample)
+        // Dynamic vendor telemetry handles (loaded lazily on first detailed HUD sample; Windows only)
         bool vendor_init = false;
+#if defined(_WIN32)
         HMODULE adl_dll = nullptr;
+#endif
         void* adl_ctx = nullptr;
         int adl_adapter = -1;
+#if defined(_WIN32)
         using AdlDestroyFn = int(__cdecl*)(void*);
         using AdlPmLogFn = int(__cdecl*)(void*, int, void*);
+#else
+        using AdlDestroyFn = int (*)(void*);
+        using AdlPmLogFn = int (*)(void*, int, void*);
+#endif
         AdlDestroyFn adl_destroy = nullptr;
         AdlPmLogFn adl_pmlog = nullptr;
+#if defined(_WIN32)
         HMODULE nvml_dll = nullptr;
+#endif
         void* nvml_dev = nullptr;
+#if defined(_WIN32)
         using NvmlShutdownFn = int(__cdecl*)();
         using NvmlUtilFn = int(__cdecl*)(void*, void*);
         using NvmlTempFn = int(__cdecl*)(void*, unsigned int, unsigned int*);
         using NvmlPowerFn = int(__cdecl*)(void*, unsigned int*);
         using NvmlClockFn = int(__cdecl*)(void*, unsigned int, unsigned int*);
+#else
+        using NvmlShutdownFn = int (*)();
+        using NvmlUtilFn = int (*)(void*, void*);
+        using NvmlTempFn = int (*)(void*, unsigned int, unsigned int*);
+        using NvmlPowerFn = int (*)(void*, unsigned int*);
+        using NvmlClockFn = int (*)(void*, unsigned int, unsigned int*);
+#endif
         NvmlShutdownFn nvml_shutdown = nullptr;
         NvmlUtilFn nvml_util = nullptr;
         NvmlTempFn nvml_temp = nullptr;
@@ -1195,11 +1221,14 @@ void Overlay::Impl::refresh_counter_text(double now_s) {
 
 namespace {
 
+#if defined(_WIN32)
 uint64_t ft_to_u64(const FILETIME& ft) {
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
 }
+#endif
 
 std::string query_cpu_brand_string() {
+#if defined(_WIN32)
     int regs[4] = {};
     __cpuid(regs, static_cast<int>(0x80000000u));
     if (static_cast<uint32_t>(regs[0]) < 0x80000004u) return "CPU";
@@ -1208,6 +1237,20 @@ std::string query_cpu_brand_string() {
         __cpuid(regs, static_cast<int>(0x80000002u + i));
         std::memcpy(brand + i * 16, regs, 16);
     }
+#else
+    // cpuid(0x80000004..): EBX ECX EDX at indices 2..4 of the same leaf order, via gcc intrinsics
+    char brand[49] = {};
+    uint32_t max_leaf = 0;
+    const uint32_t ids[4] = {};
+    __get_cpuid(0x80000000, &max_leaf, nullptr, nullptr, nullptr);
+    if (max_leaf < 0x80000004u) return "CPU";
+    for (int i = 0; i < 3; ++i) {
+        uint32_t a, b, c, d;
+        __get_cpuid(0x80000002u + i, &a, &b, &c, &d);
+        uint32_t words[4] = {a, b, c, d};
+        std::memcpy(brand + i * 16, words, 16);
+    }
+#endif
     brand[48] = '\0';
     std::string s(brand);
     while (!s.empty() && s.front() == ' ') s.erase(s.begin());
@@ -1215,7 +1258,7 @@ std::string query_cpu_brand_string() {
     return s.empty() ? "CPU" : s;
 }
 
-void* __cdecl adl_alloc_cb(int sz) {
+void* adl_alloc_cb(int sz) {
     return std::malloc(static_cast<size_t>(sz > 0 ? sz : 1));
 }
 
@@ -1239,6 +1282,7 @@ void Overlay::Impl::shutdown_perf_hud() {
         perf.adl_destroy(perf.adl_ctx);
         perf.adl_ctx = nullptr;
     }
+#if defined(_WIN32)
     if (perf.adl_dll) {
         FreeLibrary(perf.adl_dll);
         perf.adl_dll = nullptr;
@@ -1251,6 +1295,7 @@ void Overlay::Impl::shutdown_perf_hud() {
         FreeLibrary(perf.nvml_dll);
         perf.nvml_dll = nullptr;
     }
+#endif
     perf.vendor_init = false;
 }
 
@@ -1293,6 +1338,7 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
     perf.hw_last_s = now_s;
 
     // 1. CPU utilization (total & this game process)
+#if defined(_WIN32)
     FILETIME s_idle{}, s_kern{}, s_user{}, p_create{}, p_exit{}, p_kern{}, p_user{};
     if (GetSystemTimes(&s_idle, &s_kern, &s_user) &&
         GetProcessTimes(GetCurrentProcess(), &p_create, &p_exit, &p_kern, &p_user)) {
@@ -1315,8 +1361,52 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
         perf.prev_proc_user = pu;
         perf.have_cpu_prev = true;
     }
+#else
+    {
+        // /proc/stat and /proc/self/stat, the same counters as GetSystemTimes/GetProcessTimes (fields 14/15 = utime/stime, jiffies)
+        std::ifstream stat_f("/proc/stat");
+        std::string cpu;
+        uint64_t u = 0, ni = 0, sy = 0, idl = 0, iow = 0;
+        if ((stat_f >> cpu >> u >> ni >> sy >> idl >> iow) && cpu == "cpu") {
+            std::ifstream self("/proc/self/stat");
+            std::string line;
+            std::getline(self, line);
+            uint64_t pk = 0, pu = 0;
+            const size_t rp = line.rfind(')');
+            if (rp != std::string::npos) {
+                std::istringstream after(line.substr(rp + 2));
+                std::string tok;
+                for (int field = 3; field <= 15; ++field) {
+                    if (!(after >> tok)) break;
+                    if (field == 14) pu = std::strtoull(tok.c_str(), nullptr, 10);       // utime (ticks)
+                    else if (field == 15) pk = std::strtoull(tok.c_str(), nullptr, 10);  // stime
+                }
+            }
+            // Save the summed counters in the existing fields: prev_sys_kernel holds the old busy total (user+nice+system),
+            // prev_sys_user stays zero, prev_sys_idle the old idle — the deltas line up with the Windows branch.
+            const uint64_t total = u + ni + sy;
+            if (perf.have_cpu_prev) {
+                const uint64_t dtot = (total - perf.prev_sys_kernel) - perf.prev_sys_user;
+                const uint64_t didle = idl - perf.prev_sys_idle;
+                const uint64_t dproc = (pk - perf.prev_proc_kernel) + (pu - perf.prev_proc_user);
+                if (dtot > didle) {
+                    const double busy = static_cast<double>(dtot - didle);
+                    perf.cpu_total_pct = std::clamp(static_cast<int>(std::lround(100.0 * busy / static_cast<double>(dtot))), 0, 100);
+                    perf.cpu_game_pct = std::clamp(static_cast<int>(std::lround(100.0 * static_cast<double>(dproc) / static_cast<double>(dtot))), 0, 100);
+                }
+            }
+            perf.prev_sys_kernel = total;
+            perf.prev_sys_user = 0;
+            perf.prev_sys_idle = idl;
+            perf.prev_proc_kernel = pk;
+            perf.prev_proc_user = pu;
+            perf.have_cpu_prev = true;
+        }
+    }
+#endif
 
     // 2. RAM (system used/total + game process working set)
+#if defined(_WIN32)
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
@@ -1329,6 +1419,29 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
         perf.ram_game_gb = static_cast<double>(pmc.WorkingSetSize) / kGiB;
     }
+#else
+    {
+        // /proc/meminfo MemTotal/MemAvailable; /proc/self/statm resident pages for the working set
+        std::ifstream mi("/proc/meminfo");
+        std::string key;
+        uint64_t v = 0;
+        std::string unit;
+        constexpr double kGiB = 1024.0 * 1024.0;
+        while (mi >> key >> v >> unit) {
+            if (key == "MemTotal:") perf.ram_total_gb = static_cast<double>(v) / kGiB;
+            else if (key == "MemAvailable:") {
+                if (perf.ram_total_gb > 0.0) perf.ram_used_gb = perf.ram_total_gb - static_cast<double>(v) / kGiB;
+                break;
+            }
+        }
+        std::ifstream statm("/proc/self/statm");
+        uint64_t total_pages = 0, resident = 0;
+        if (statm >> total_pages >> resident) {
+            long page = sysconf(_SC_PAGESIZE);
+            if (page > 0) perf.ram_game_gb = static_cast<double>(resident * static_cast<uint64_t>(page)) / (1024.0 * 1024.0 * 1024.0);
+        }
+    }
+#endif
 
     // 3. VRAM via Vulkan VK_EXT_memory_budget (fallback: device vram_bytes); another renderer's GPU when it presents
     if (!ctx.device && foreign_physical != VK_NULL_HANDLE) {
@@ -1373,9 +1486,11 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
         }
     }
 
-    // 4. GPU utilization / temp / power / clock via dynamic AMD ADL2 or NVIDIA NVML
+    // 4. GPU utilization / temp / power / clock via dynamic AMD ADL2 or NVIDIA NVML (Windows only;
+    //    POSIX falls back to the gpu-busy estimate and shows neither sensor grid)
     const uint32_t vid = ctx.device ? ctx.device->gpu().vendor_id : foreign_vendor;
     if (vid == 0) return;   // the presenting GPU is not known yet: ask the vendor library once it is
+#if defined(_WIN32)
     if (!perf.vendor_init) {
         perf.vendor_init = true;
         if (vid == 0x1002) {
@@ -1420,6 +1535,9 @@ void Overlay::Impl::refresh_perf_hud(double now_s) {
             }
         }
     }
+#else
+    perf.vendor_init = true;
+#endif  // _WIN32 (vendor telemetry libraries)
 
     perf.gpu_util_pct = -1;
     perf.gpu_temp_c = -1;
@@ -1656,11 +1774,15 @@ void Overlay::Impl::draw_perf_hud(const FrameInfo& f, double now_s) {
     if (ctx.foreign) {
         // NVN-HLE replaces the game's DLSS with NVIDIA DLSS when Streamline is beside the exe, else with FSR 1
         static const bool have_sl = [] {
+#if defined(_WIN32)
             char path[MAX_PATH] = {};
             GetModuleFileNameA(nullptr, path, MAX_PATH);
             std::string dir(path);
             dir = dir.substr(0, dir.find_last_of("\\/") + 1);
             return GetFileAttributesA((dir + "user\\streamline\\sl.interposer.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+#else
+            return false;   // Streamline ships as Windows DLLs only
+#endif
         }();
         const std::string up = nvn::n2den::get_setting("nvn_upscaler");
         const char* scl = up == "Fsr1" ? "FSR 1" : up == "Copy" ? "bilinear" : have_sl ? "NVIDIA DLSS" : (zh ? "FSR 1 (无 Streamline)" : "FSR 1 (no Streamline)");

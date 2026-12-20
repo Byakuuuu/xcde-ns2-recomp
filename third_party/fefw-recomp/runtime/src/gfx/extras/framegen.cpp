@@ -4,7 +4,9 @@
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
 
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cctype>

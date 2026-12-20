@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The frame loop of the graphics shell (scene.h: run_scene). The order inside one frame is the low-latency design: wait for the
 // frame's scheduled start (FrameLimiter), THEN pump the platform and read input, then record and present.
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include <sched.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <sys/resource.h>
+#include <sys/time.h>
+#endif
 
 #include <algorithm>
 
@@ -91,14 +99,30 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
             overlay->install_on_renderer();
         }
 
-        DWORD old_class = 0;
+        // Priority boost: the Windows process/thread priority pair becomes a raised realtime-ish scheduling policy on POSIX.
         int old_prio = 0;
+#if defined(_WIN32)
+        DWORD old_class = 0;
         if (d.boost_priority) {
             old_class = GetPriorityClass(GetCurrentProcess());
             old_prio = GetThreadPriority(GetCurrentThread());
             SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         }
+#else
+        struct sched_param old_sp{};
+        int old_policy = SCHED_OTHER;
+        struct sched_param new_sp{};
+        new_sp.sched_priority = 10;
+        if (d.boost_priority) {
+            pthread_getschedparam(pthread_self(), &old_policy, &old_sp);
+            if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &new_sp) != 0) {
+                // Needs privileges; fall back to a nicety bump, best effort.
+                setpriority(PRIO_PROCESS, 0, -10);
+                old_prio = 1;
+            }
+        }
+#endif
 
         input::queue_clear();
         dev->validation_reset();
@@ -149,8 +173,16 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
         rend->wait_idle();
 
         if (d.boost_priority) {
+#if defined(_WIN32)
             SetThreadPriority(GetCurrentThread(), old_prio);
             SetPriorityClass(GetCurrentProcess(), old_class);
+#else
+            if (old_prio == 0) {
+                pthread_setschedparam(pthread_self(), old_policy, &old_sp);
+            } else {
+                setpriority(PRIO_PROCESS, 0, 10);
+            }
+#endif
         }
         res.frames = rendered;
         res.input_to_submit_mean_ms = lat_n ? lat_sum / static_cast<double>(lat_n) : 0;

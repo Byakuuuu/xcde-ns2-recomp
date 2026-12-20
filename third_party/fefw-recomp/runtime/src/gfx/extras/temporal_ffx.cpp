@@ -2,7 +2,9 @@
 // AMD FSR 3.1 through the FidelityFX API (temporal.h). The Vulkan DLLs are loaded at run time: the FSR SDK v2.4.0 pair
 // amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll (MIT, signed), or the v1.1.4 amd_fidelityfx_vk.dll; [upscale] fsr_dll names
 // one explicitly, otherwise upscalers\fsr3\ (the release package) or the executable's folder is searched. The upscaler version is the newest the DLL offers for this GPU (FSR 3.1.x; FSR 4 where AMD supports it).
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -19,12 +21,15 @@
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 
+#if defined(_WIN32)
 #include "../../../third_party/amd_ffx_api/api/include/ffx_api.h"
 #include "../../../third_party/amd_ffx_api/api/include/ffx_api_types.h"
 #include "../../../third_party/amd_ffx_api/api/include/vk/ffx_api_vk.h"
 #include "../../../third_party/amd_ffx_api/upscalers/include/ffx_upscale.h"
+#endif
 
 namespace nxrt::extras {
+#if defined(_WIN32)
 namespace {
 
 constexpr const char* kTag = "fsr3";
@@ -674,4 +679,12 @@ TemporalBackend* temporal_ffx(void* gfx_device) {
     return inst;
 }
 
+#else  // !_WIN32
+
+void set_ffx_version_live(const char*) {}
+std::string temporal_ffx_active_version() { return {}; }
+bool temporal_ffx_available() { return false; }   // the FidelityFX runtime is Windows DLLs only
+TemporalBackend* temporal_ffx(void*) { return nullptr; }
+
+#endif  // _WIN32
 }  // namespace nxrt::extras

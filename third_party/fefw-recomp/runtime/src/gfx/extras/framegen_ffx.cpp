@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// FSR 3 frame generation through the FidelityFX API 1.1.4 (framegen_ffx.h).
+// FSR 3 frame generation through the FidelityFX API 1.1.4 (framegen_ffx.h). The FidelityFX runtime ships as Windows
+// DLLs only; on POSIX every entry point is a no-op stub.
 #include "extras/framegen_ffx.h"
 
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -19,12 +22,15 @@
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 
+#if defined(_WIN32)
 #include "../../../third_party/amd_ffx_api_fg/ffx_api.h"
 #include "../../../third_party/amd_ffx_api_fg/ffx_api_types.h"
 #include "../../../third_party/amd_ffx_api_fg/ffx_framegeneration.h"
 #include "../../../third_party/amd_ffx_api_fg/vk/ffx_api_vk.h"
+#endif
 
 namespace nxrt::extras {
+#if defined(_WIN32)
 namespace {
 
 constexpr const char* kTag = "framegen";
@@ -570,4 +576,14 @@ uint64_t ffx_fg_present_count() {
     return f.sc_ctx && f.fns.pOutGetLastPresentCountFFXAPI ? f.fns.pOutGetLastPresentCountFFXAPI(f.sc) : 0;
 }
 
+}  // namespace
+#else  // !_WIN32
+
+bool ffx_fg_wanted() { return false; }              // the FidelityFX runtime is Windows DLLs only
+uint32_t ffx_fg_extra_queues(uint32_t) { return 0; }
+void ffx_fg_install(gfx::Device&, uint32_t) {}
+bool ffx_fg_frame(VkCommandBuffer, const FfxFgFrame&) { return false; }
+uint64_t ffx_fg_present_count() { return 0; }
+
+#endif  // _WIN32
 }  // namespace nxrt::extras

@@ -4,8 +4,11 @@
 // (release package: upscalers\streamline\).
 // Nothing is linked. Streamline has to see vkCreateInstance / vkCreateDevice / the swapchain calls, so with DLSS or DLAA selected at start-up
 // the Vulkan loader functions come from its vkGetInstanceProcAddr (streamline_preinit, called by vk_device.cpp before volk is initialised).
-// Choosing DLSS later in the F1 page takes effect at the next start.
+// Choosing DLSS later in the F1 page takes effect at the next start. Streamline ships as Windows DLLs only;
+// on POSIX every entry point is a no-op stub.
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 
 #include <atomic>
 #include <cctype>
@@ -20,6 +23,7 @@
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 
+#if defined(_WIN32)
 #include "../../../third_party/nvidia_streamline/include/sl.h"
 #include "../../../third_party/nvidia_streamline/include/sl_consts.h"
 #include "../../../third_party/nvidia_streamline/include/sl_dlss.h"
@@ -27,8 +31,10 @@
 
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "crypt32.lib")
+#endif
 
 namespace nxrt::extras {
+#if defined(_WIN32)
 namespace {
 
 constexpr const char* kTag = "dlss";
@@ -462,4 +468,18 @@ TemporalBackend* temporal_dlss(void* gfx_device, bool dlaa) {
     return inst;
 }
 
+#else  // !_WIN32
+
+void set_dlss_preset_live(const char*) {}
+std::string dlss_preset_current() { return {}; }
+bool temporal_dlss_available() { return false; }   // Streamline ships as Windows DLLs only
+bool temporal_dlss_started() { return false; }
+void* streamline_proc(const char*) { return nullptr; }
+PFN_vkGetInstanceProcAddr streamline_preinit() { return nullptr; }
+bool streamline_framegen_available() { return false; }
+void streamline_check_framegen(VkPhysicalDevice) {}
+void streamline_shutdown() {}
+TemporalBackend* temporal_dlss(void*, bool) { return nullptr; }
+
+#endif  // _WIN32
 }  // namespace nxrt::extras
