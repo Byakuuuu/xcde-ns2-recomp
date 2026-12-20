@@ -19,9 +19,11 @@
 #include "nxrt/services.h"
 #include "services_internal.h"
 
+#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#endif
 
 namespace nxrt::services {
 
@@ -185,7 +187,8 @@ int parse_region(const std::string& s, int def) {
     return def;
 }
 
-// The Windows display language as the closest Switch language, or false when Windows uses a language the Switch has none for.
+// The host display language as the closest Switch language, or false when the host uses a language the Switch has none for.
+#if defined(_WIN32)
 bool windows_language(Language& out) {
     const LANGID id = GetUserDefaultUILanguage();
     const WORD sub = SUBLANGID(id);
@@ -211,6 +214,36 @@ bool windows_language(Language& out) {
     default: return false;
     }
 }
+#else
+#include <clocale>
+bool windows_language(Language& out) {
+    const char* loc = setlocale(LC_MESSAGES, nullptr);
+    if (!loc || !*loc) loc = std::getenv("LC_ALL");
+    if (!loc || !*loc) loc = std::getenv("LC_MESSAGES");
+    if (!loc || !*loc) loc = std::getenv("LANG");
+    if (!loc || !*loc) return false;
+    const std::string tag = lower(std::string(loc));
+    auto starts = [&tag](const char* p) { return tag.rfind(p, 0) == 0; };
+    if (starts("ja")) { out = Language::Japanese; return true; }
+    if (starts("en_ca")) { out = Language::AmericanEnglish; return true; }
+    if (starts("en_us")) { out = Language::AmericanEnglish; return true; }
+    if (starts("en_gb") || starts("en_au") || starts("en")) { out = Language::BritishEnglish; return true; }
+    if (starts("fr_ca")) { out = Language::CanadianFrench; return true; }
+    if (starts("fr")) { out = Language::French; return true; }
+    if (starts("de")) { out = Language::German; return true; }
+    if (starts("it")) { out = Language::Italian; return true; }
+    if (starts("es_ar") || starts("es_mx") || starts("es_419")) { out = Language::LatinAmericanSpanish; return true; }
+    if (starts("es")) { out = Language::Spanish; return true; }
+    if (starts("ko")) { out = Language::Korean; return true; }
+    if (starts("nl")) { out = Language::Dutch; return true; }
+    if (starts("pt_br")) { out = Language::BrazilianPortuguese; return true; }
+    if (starts("pt")) { out = Language::Portuguese; return true; }
+    if (starts("ru")) { out = Language::Russian; return true; }
+    if (starts("zh_tw") || starts("zh_hant")) { out = Language::TraditionalChinese; return true; }
+    if (starts("zh")) { out = Language::SimplifiedChinese; return true; }
+    return false;
+}
+#endif
 
 // A language the title supports: the wanted one, else its nearest sibling the title has (British for American English and so on), else
 // false.
@@ -240,12 +273,16 @@ bool supported_or_sibling(Language want, uint32_t mask, Language& out) {
 // The player's pick in the play-mode settings file ([tweaks] language of controls.ini, set from the launcher), or "" when there is none. Read
 // here with the plain ini reader so the language is known before the play-mode settings are loaded.
 std::string controls_language() {
+#if defined(_WIN32)
     const std::string rel = config_get_str("play", "controls", "controls.ini");
     char full[MAX_PATH];
     if (!GetFullPathNameA(rel.c_str(), MAX_PATH, full, nullptr)) return {};
     char buf[64] = {};
     GetPrivateProfileStringA("tweaks", "language", "", buf, sizeof buf, full);
     return trim(buf);
+#else
+    return {};   // controls.ini [tweaks] language is a Windows-launcher concept; the play-mode ini path covers POSIX
+#endif
 }
 
 uint32_t parse_language_mask(const std::string& s, uint32_t def) {
@@ -375,8 +412,14 @@ std::string save_dir() {
     std::string d = config_get_str("fs", "save_dir", "");
     if (!d.empty()) return d;
     const char* appdata = std::getenv("APPDATA");
+    const char* home = std::getenv("XDG_DATA_HOME");
     const char* folder = game::info().save_folder;
+#if defined(_WIN32)
     return std::string(appdata && *appdata ? appdata : ".") + "\\" + (folder && *folder ? folder : "nxrt") + "\\save";
+#else
+    const char* base = home && *home ? home : std::getenv("HOME");
+    return std::string(base && *base ? base : ".") + "/" + (folder && *folder ? folder : "nxrt") + "/save";
+#endif
 }
 
 // [fs] tag_textures: the last file name a **guest thread** read (HANDOVER 87). The NVN layer copies it into the textures that thread

@@ -31,8 +31,18 @@
 #include "nxrt/tt.h"
 #include "services_internal.h"
 
+#if defined(_WIN32)
 #include <windows.h>
+#if defined(_WIN32)
 #include <bcrypt.h>
+#pragma comment(lib, "bcrypt")
+#else
+#include <sys/random.h>
+#endif
+#else
+#include <sys/random.h>
+#include <cerrno>
+#endif
 
 #pragma comment(lib, "bcrypt")
 
@@ -116,11 +126,24 @@ std::shared_ptr<Service> make_csrng() {
             }
             while (off < b.size) {
                 const uint64_t n = std::min<uint64_t>(b.size - off, 0x10000000ull);
+#if defined(_WIN32)
                 const NTSTATUS st = BCryptGenRandom(nullptr, buf_mut(b) + off, static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
                 if (!BCRYPT_SUCCESS(st)) {
                     NXLOG_E("csrng", "BCryptGenRandom failed: 0x%lX", static_cast<unsigned long>(st));
                     return kNotSupported;
                 }
+#else
+                ssize_t got = 0;
+                while (got < static_cast<ssize_t>(n)) {
+                    const ssize_t r = getrandom(buf_mut(b) + off + got, static_cast<size_t>(n - got), 0);
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        NXLOG_E("csrng", "getrandom failed: errno %d", errno);
+                        return kNotSupported;
+                    }
+                    got += r;
+                }
+#endif
                 off += n;
             }
             NXLOG_D("csrng", "GenerateRandomBytes: %llu bytes", static_cast<unsigned long long>(b.size));
@@ -383,18 +406,7 @@ static std::string aoc_romfs_of_id(uint64_t id) {
 
 static std::filesystem::path aoc_path_from_str(const std::string& p) {
     if (p.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p.data(), static_cast<int>(p.size()), nullptr, 0);
-    UINT cp = CP_UTF8;
-    DWORD flags = MB_ERR_INVALID_CHARS;
-    if (n <= 0) {
-        cp = CP_ACP;
-        flags = 0;
-        n = MultiByteToWideChar(cp, flags, p.data(), static_cast<int>(p.size()), nullptr, 0);
-    }
-    if (n <= 0) return {};
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(cp, flags, p.data(), static_cast<int>(p.size()), w.data(), n);
-    return std::filesystem::path(std::move(w));
+    return std::filesystem::u8path(p);
 }
 
 static bool aoc_is_dir(const std::string& p) {

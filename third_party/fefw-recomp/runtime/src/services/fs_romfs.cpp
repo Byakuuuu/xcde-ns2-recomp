@@ -7,7 +7,14 @@
 #endif
 #include "fs_romfs.h"
 
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -76,28 +83,44 @@ uint64_t bucket_count(uint64_t n) {
 bool to_utf8(const std::wstring& w, std::string& out) {
     out.clear();
     if (w.empty()) return true;
+#if defined(_WIN32)
     const int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
     if (n <= 0) return false;
     out.resize(static_cast<size_t>(n));
     return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr) == n;
+#else
+    // On POSIX the internal wide strings hold the host narrow paths widened one byte per character.
+    out.resize(w.size());
+    for (size_t i = 0; i < w.size(); ++i) out[i] = static_cast<char>(w[i]);
+    return true;
+#endif
 }
 
 bool to_wide(const std::string& s, std::wstring& out) {
+#if defined(_WIN32)
     out.clear();
     if (s.empty()) return false;
     const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
     if (n <= 0) return false;
     out.resize(static_cast<size_t>(n));
     return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n) == n;
+#else
+    out.assign(s.begin(), s.end());
+    return !out.empty();
+#endif
 }
 
-// Host paths that may exceed MAX_PATH get the extended-length prefix. The input must already use backslashes.
+// Host paths that may exceed MAX_PATH get the extended-length prefix (Windows only). The input must already use backslashes.
+#if defined(_WIN32)
 std::wstring long_path(std::wstring p) {
     std::replace(p.begin(), p.end(), L'/', L'\\');
     if (p.size() < kLongPath || p.compare(0, 4, L"\\\\?\\") == 0) return p;
     if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
     return L"\\\\?\\" + p;
 }
+#else
+std::wstring long_path(std::wstring p) { return p; }
+#endif
 
 // One folder or file of the host tree. Layout fields are filled in once the tree is complete.
 struct Node {
@@ -117,27 +140,77 @@ struct Node {
     uint64_t data = 0;           // files: offset of the data from the partition start
 };
 
-bool read_whole_host_file(const std::wstring& path, std::vector<uint8_t>& out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+// Opens a host file read-only; POSIX returns an fd, Windows a HANDLE. Both wrapped by a narrow accessor pair below.
+#if defined(_WIN32)
+using HostHandle = HANDLE;
+constexpr HostHandle kInvalidHost = INVALID_HANDLE_VALUE;
+HostHandle host_open_read(const std::wstring& p) {
+    return CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+bool host_size(HostHandle h, uint64_t* size) {
     LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > (128ll << 20)) {
-        CloseHandle(h);
-        return false;
-    }
-    out.resize(static_cast<size_t>(sz.QuadPart));
-    size_t pos = 0;
-    while (pos < out.size()) {
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(out.size() - pos, 1u << 24));
-        DWORD got = 0;
-        if (!ReadFile(h, out.data() + pos, chunk, &got, nullptr) || got == 0) {
-            CloseHandle(h);
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) return false;
+    *size = static_cast<uint64_t>(sz.QuadPart);
+    return true;
+}
+bool host_read_at(HostHandle h, uint64_t ofs, uint8_t* dst, uint64_t n) {
+    OVERLAPPED ov{};
+    ov.Offset = static_cast<DWORD>(ofs & 0xFFFFFFFFull);
+    ov.OffsetHigh = static_cast<DWORD>(ofs >> 32);
+    DWORD got = 0;
+    return ReadFile(h, dst, static_cast<DWORD>(n), &got, &ov) && got == n;
+}
+void host_close(HostHandle h) { CloseHandle(h); }
+#else
+using HostHandle = int;
+constexpr HostHandle kInvalidHost = -1;
+HostHandle host_open_read(const std::wstring& p) {
+    std::string s;
+    to_utf8(p, s);
+    return open(s.c_str(), O_RDONLY);
+}
+bool host_size(HostHandle h, uint64_t* size) {
+    struct stat st;
+    if (fstat(h, &st) != 0 || st.st_size < 0) return false;
+    *size = static_cast<uint64_t>(st.st_size);
+    return true;
+}
+bool host_read_at(HostHandle h, uint64_t ofs, uint8_t* dst, uint64_t n) {
+    while (n > 0) {
+        const ssize_t got = pread(h, dst, static_cast<size_t>(std::min<uint64_t>(n, 1ull << 30)), static_cast<off_t>(ofs));
+        if (got < 0) {
+            if (errno == EINTR) continue;
             return false;
         }
-        pos += got;
+        if (got == 0) return false;
+        dst += got;
+        ofs += static_cast<uint64_t>(got);
+        n -= static_cast<uint64_t>(got);
     }
-    CloseHandle(h);
+    return true;
+}
+void host_close(HostHandle h) { close(h); }
+#endif
+
+bool read_whole_host_file(const std::wstring& path, std::vector<uint8_t>& out) {
+    HostHandle h = host_open_read(path);
+    if (h == kInvalidHost) return false;
+    uint64_t total = 0;
+    if (!host_size(h, &total) || total > (128ull << 20)) {
+        host_close(h);
+        return false;
+    }
+    out.resize(static_cast<size_t>(total));
+    size_t pos = 0;
+    while (pos < out.size()) {
+        if (!host_read_at(h, pos, out.data() + pos, out.size() - pos)) {
+            host_close(h);
+            return false;
+        }
+        pos = out.size();
+    }
+    host_close(h);
     return true;
 }
 
@@ -193,13 +266,24 @@ bool is_safe_layer_rel(const std::string& rel) {
     return true;
 }
 
+// Opens a stream over a possibly long host path (POSIX takes narrow paths only).
+#if defined(_WIN32)
+std::ifstream open_stream(const std::wstring& p) { return std::ifstream(long_path(p), std::ios::binary); }
+#else
+std::ifstream open_stream(const std::wstring& p) {
+    std::string s;
+    to_utf8(p, s);
+    return std::ifstream(s, std::ios::binary);
+}
+#endif
+
 // Reads mods/.mod_layers.tsv (<mod_name>\t<rel_subdir> lines) written by the launcher for mod.json option layers.
 std::map<std::string, std::vector<std::string>> read_mod_layers(const std::filesystem::path& mods_dir) {
     std::map<std::string, std::vector<std::string>> out;
     std::error_code ec;
     const std::filesystem::path p = mods_dir / ".mod_layers.tsv";
     if (!std::filesystem::is_regular_file(p, ec)) return out;
-    std::ifstream in(long_path(p), std::ios::binary);
+    std::ifstream in = open_stream(p.wstring());
     if (!in) return out;
     std::string line;
     while (std::getline(in, line)) {
@@ -877,12 +961,12 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
 
 // One host file kept open. The box closes its handle when the last reader and the cache have let go of it.
 struct HandleBox {
-    HANDLE h = INVALID_HANDLE_VALUE;
+    HostHandle h = kInvalidHost;
     HandleBox() = default;
     HandleBox(const HandleBox&) = delete;
     HandleBox& operator=(const HandleBox&) = delete;
     ~HandleBox() {
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if (h != kInvalidHost) host_close(h);
     }
 };
 
@@ -921,9 +1005,8 @@ struct RomfsImage::Impl {
             }
         }
         const FileRec& f = l.files[idx];
-        HANDLE h = CreateFileW(f.host.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return nullptr;
+        HostHandle h = host_open_read(f.host);
+        if (h == kInvalidHost) return nullptr;
         auto box = std::make_shared<HandleBox>();
         box->h = h;
         if (cache.size() < kOpenFiles) {
@@ -936,19 +1019,15 @@ struct RomfsImage::Impl {
         return box;
     }
 
-    // Positioned reads (OVERLAPPED offset), so concurrent readers of one handle need no seek lock.
+    // Positioned reads, so concurrent readers of one handle need no seek lock.
     bool read_host(uint32_t idx, uint64_t ofs, uint8_t* out, uint64_t n) const {
         std::shared_ptr<HandleBox> box = acquire(idx);
         if (!box) return false;
-        const mem::ww::OsWriteScope ws(out, n);   // ReadFile fails on a page the write tracker made read-only
+        const mem::ww::OsWriteScope ws(out, n);   // read fails on a page the write tracker made read-only
         while (n > 0) {
-            const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(n, 1ull << 30));
-            OVERLAPPED ov{};
-            ov.Offset = static_cast<DWORD>(ofs & 0xFFFFFFFFull);
-            ov.OffsetHigh = static_cast<DWORD>(ofs >> 32);
-            DWORD got = 0;
+            const uint64_t chunk = std::min<uint64_t>(n, 1ull << 30);
             // A short read means the file shrank since build(): an error, not zeros.
-            if (!ReadFile(box->h, out, chunk, &got, &ov) || got != chunk) return false;
+            if (!host_read_at(box->h, ofs, out, chunk)) return false;
             out += chunk;
             ofs += chunk;
             n -= chunk;
@@ -993,24 +1072,14 @@ struct RomfsImage::Impl {
     static constexpr uint64_t kArdHeader = 0x30;
 
     bool read_rec(const std::wstring& path, uint64_t at, uint8_t* dst, uint64_t len, uint64_t* file_size = nullptr) const {
-        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        if (file_size) {
-            LARGE_INTEGER sz{};
-            if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
-                CloseHandle(h);
-                return false;
-            }
-            *file_size = static_cast<uint64_t>(sz.QuadPart);
+        HostHandle h = host_open_read(path);
+        if (h == kInvalidHost) return false;
+        if (file_size && !host_size(h, file_size)) {
+            host_close(h);
+            return false;
         }
-        LARGE_INTEGER li;
-        li.QuadPart = static_cast<LONGLONG>(at);
-        bool ok = SetFilePointerEx(h, li, nullptr, FILE_BEGIN) != 0;
-        if (ok) {
-            DWORD got = 0;
-            ok = ReadFile(h, dst, static_cast<DWORD>(len), &got, nullptr) != 0 && got == len;
-        }
-        CloseHandle(h);
+        const bool ok = host_read_at(h, at, dst, len);
+        host_close(h);
         return ok;
     }
 

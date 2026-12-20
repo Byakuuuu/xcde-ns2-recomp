@@ -14,7 +14,12 @@
 // fatal: ThrowFatal / ThrowFatalWithPolicy / ThrowFatalWithCpuContext write a crash report (<exe>_fatal.txt next to the exe, or
 // [fatal] report_path), log it at Error, signal the fatal event of fatal:p and terminate the process with exit code 5 unless
 // [fatal] terminate is false.
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include <unistd.h>
+#include <limits.h>
+#endif
 
 #include <cstdio>
 #include <cstring>
@@ -283,9 +288,16 @@ uint64_t rd64(const uint8_t* p, size_t off) {
 
 // <exe path without extension>_fatal.txt, the way the crash handler names its file.
 std::string default_report_path() {
+#if defined(_WIN32)
     char exe[1024] = {};
     const DWORD n = GetModuleFileNameA(nullptr, exe, sizeof exe);
     std::string p(exe, n < sizeof exe ? n : sizeof exe - 1);
+#else
+    char exe[PATH_MAX] = {};
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    std::string p;
+    if (n > 0) p.assign(exe, static_cast<size_t>(n));
+#endif
     const size_t slash = p.find_last_of("\\/");
     const size_t dot = p.find_last_of('.');
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) p.erase(dot);
@@ -389,7 +401,13 @@ uint32_t throw_fatal(uint64_t code, uint32_t policy, uint64_t pid, const uint8_t
         g.fatal_event.signal();
     }
     log_flush();
-    if (config_get_bool("fatal", "terminate", true)) TerminateProcess(GetCurrentProcess(), 5);
+    if (config_get_bool("fatal", "terminate", true)) {
+#if defined(_WIN32)
+        TerminateProcess(GetCurrentProcess(), 5);
+#else
+        _exit(5);
+#endif
+    }
     return 0;
 }
 

@@ -6,10 +6,12 @@
 // device already holds kMaxQueued buffers, or the pool is empty, write() drops the rest and reports how many frames it accepted, so
 // the caller never blocks. The voice callback also counts underruns (OnVoiceProcessingPassStart with nothing queued). The source
 // voice carries the process master volume ([audio] volume), re-applied whenever it changes.
+#if defined(_WIN32)
 #include <windows.h>
 #include <objbase.h>
 #include <mmreg.h>
 #include <xaudio2.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -26,9 +28,13 @@
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 
+#if defined(_WIN32)
 #pragma comment(lib, "xaudio2.lib")
+#endif
 
 namespace nxrt::audio {
+
+#if defined(_WIN32)
 namespace {
 
 // audout submits each guest buffer as its own voice buffer (often 5-10 ms each) and keeps the guest's queue plus [audio] out_latency_ms in
@@ -446,3 +452,13 @@ std::shared_ptr<AudioSink> make_xaudio2_sink() {
 }
 
 }  // namespace nxrt::audio
+
+#else  // !_WIN32
+
+std::shared_ptr<AudioSink> make_xaudio2_sink() {
+    return nullptr;   // XAudio2 is Windows-only; the POSIX build registers no sink from this file
+}
+
+}  // namespace nxrt::audio
+
+#endif

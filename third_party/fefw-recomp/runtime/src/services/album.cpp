@@ -12,7 +12,10 @@
 // Switch 2, 0x400 on Switch 1), buffer 1 the image (both MapAlias in-buffers). Reply: the 0x20-byte ApplicationAlbumEntry. Cmds 203
 // (Ex0, no ApplicationData) and 210 (Ex2, a user id list) share the raw layout and take the image as their largest buffer.
 // ApplicationAlbumEntry layout from libnx caps.h (CapsApplicationAlbumEntry v1: u64 size, u64 hash, AlbumFileDateTime, storage,
-// content, pad, unk_x1f = 1). The PNG is encoded by the Windows Imaging Component.
+// content, pad, unk_x1f = 1). The PNG is encoded by the Windows Imaging Component on Windows, stb_image_write on POSIX.
+#if !defined(_WIN32)
+#include "../../../tools/textures/third_party/astc-encoder/Source/ThirdParty/stb_image_write.h"
+#endif
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -27,11 +30,16 @@
 #include "nxrt/log.h"
 #include "services_internal.h"
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <wincodec.h>
 
 #pragma comment(lib, "windowscodecs")
 #pragma comment(lib, "ole32")
+#else
+#include <fstream>
+#include <cstdlib>
+#endif
 
 namespace nxrt::services {
 
@@ -48,10 +56,14 @@ constexpr uint8_t kStorageSd = 1;       // CapsAlbumStorage_Sd
 constexpr uint8_t kContentScreenshot = 0;
 
 std::filesystem::path exe_dir() {
+#if defined(_WIN32)
     wchar_t buf[MAX_PATH];
     const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return std::filesystem::current_path();
     return std::filesystem::path(buf).parent_path();
+#else
+    return "/proc/self/exe";
+#endif
 }
 
 template <typename T>
@@ -69,6 +81,7 @@ std::filesystem::path album_dir() {
 }
 
 bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uint32_t width, uint32_t height, std::string* err) {
+#if defined(_WIN32)
     // 24-bit BGR rows (the album keeps no alpha; the game's alpha channel is whatever its render target held).
     const size_t stride = static_cast<size_t>(width) * 3;
     std::vector<uint8_t> bgr(stride * height);
@@ -118,6 +131,24 @@ bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uin
         return false;
     }
     return true;
+#else
+    // RGBA -> RGB rows, encode with stb_image_write.
+    const size_t stride = static_cast<size_t>(width) * 3;
+    std::vector<uint8_t> rgb(stride * height);
+    for (size_t i = 0, n = static_cast<size_t>(width) * height; i < n; ++i) {
+        rgb[i * 3 + 0] = rgba[i * 4 + 0];
+        rgb[i * 3 + 1] = rgba[i * 4 + 1];
+        rgb[i * 3 + 2] = rgba[i * 4 + 2];
+    }
+    const std::string p = file.string();
+    if (!stbi_write_png(p.c_str(), static_cast<int>(width), static_cast<int>(height), 3, rgb.data(), static_cast<int>(stride))) {
+        if (err) *err = "stbi_write_png failed";
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+        return false;
+    }
+    return true;
+#endif
 }
 
 namespace {
@@ -154,7 +185,11 @@ uint32_t save_screenshot(Request& req, Response& rsp) {
     const std::time_t t = std::chrono::system_clock::to_time_t(now);
     const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
     std::tm lt{};
+#if defined(_WIN32)
     localtime_s(&lt, &t);
+#else
+    localtime_r(&t, &lt);
+#endif
 
     std::lock_guard<std::mutex> lk(save_mu);
     const std::filesystem::path dir = album_dir();

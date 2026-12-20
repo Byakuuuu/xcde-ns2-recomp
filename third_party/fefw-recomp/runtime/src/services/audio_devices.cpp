@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Lists the active render endpoints (IMMDeviceEnumerator) for [audio] device and for the start-up log of the XAudio2 sink.
+// Lists the active render endpoints (IMMDeviceEnumerator on Windows) for [audio] device and for the start-up log of the audio sink.
+#if defined(_WIN32)
 #include <windows.h>
 #include <objbase.h>
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
+#endif
 
 #include <string>
 #include <vector>
 
 #include "nxrt/audio_sink.h"
 
+#if defined(_WIN32)
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "uuid.lib")       // PKEY_Device_FriendlyName
+#endif
 
 namespace nxrt::audio {
+
+#if defined(_WIN32)
 namespace {
 
 std::string wide_to_utf8(const wchar_t* w) {
@@ -85,5 +91,13 @@ std::vector<OutputDevice> list_output_devices() {
     if (owns_com) CoUninitialize();
     return out;
 }
+
+#else  // !_WIN32
+
+std::vector<OutputDevice> list_output_devices() {
+    return {};   // WASAPI enumeration is Windows-only; the POSIX build reports no devices from this file
+}
+
+#endif
 
 }  // namespace nxrt::audio
